@@ -97,6 +97,49 @@ Each executable movement or pulse goes through the same
 to see the current view, a registered pair (`capture_registered_pair`) for
 measurement, or glass and drop detection (`inspect_slide`).
 
+When the slide is overexposed, `camera_exposure_status` reads the controls
+available on each assigned camera while the lab is idle. Ask to lower both
+cameras by one stop, or specify 1–4 stops. On Windows, `set_camera_exposure`
+applies that relative adjustment and returns a fresh pair with manual exposure
+readback from both assigned cameras. Subsequent raw captures reapply those
+settings. Review the images and readback before adjusting again.
+
+### Measure droplet targets from a camera pair
+
+Ask Photonics Lab to locate the glass and droplets in a fresh camera pair.
+The read-only `measure_camera_targets` tool takes the run ID and capture ID
+from `capture_camera_pair` or `set_camera_exposure` and attempts automatic
+measurement. When the pair needs visual review, use `glass_corners_px` for
+the four slide corners in perimeter order in each full-resolution original.
+For `droplet_rims_px`, trace 12–16 points around each corresponding droplet's
+outer rim in each view. Supply original pixel coordinates in capture order.
+The tool checks A–D in both frames and reports the glass center, matched
+droplet centers in bed XY millimetres, and the distance between the two
+camera estimates. Candidates with insufficient evidence stay in review.
+
+For a dispensing run, send the matched bed coordinates, this run's pump
+settings and movement speeds to `preview_cycle`. The device profile supplies
+the outlet shift and verified working Z. Review the route and pulse at each
+target and approve that revision once. A site-specific Z applies at its
+recorded coordinates. [Outlet height and site setup](lab_runtime/hardware/README.md#instrument-commissioning)
+
+**Set up your own camera calibration.** Place this bench's `bed-plane.json`
+and its template PNG under `target-calibration/` in the hardware service's
+data directory. You can also set `LAB_TARGET_BED_PROFILE` to the absolute
+JSON path and keep the PNG beside it. Keep the local frames, camera IDs and
+calibration files on the computer attached to the instruments.
+
+To prepare the pair of files, capture the marked bed at 1920 × 1080 with
+both assigned cameras and identify the centers of the four physical marks.
+In the JSON, set `image_size` to `[1920,1080]`, list the two `camera_ids`
+in capture order, and add four `anchors` in A, B, C, D order. Each entry
+has `mark`, the measured bed `xy_mm`, and the two original pixel centers
+`first_px` and `second_px`. For the 200 mm square, use A (0,0), B (200,0),
+C (200,200) and D (0,200). Set `mark_templates` to the sibling PNG filename.
+For this grayscale 76 × 38 PNG, crop a 19 × 19 pixel tile around each mark's
+rounded center. Arrange the four columns A–D and the two rows in camera order.
+Check registration on a second capture before using the coordinate map.
+
 ### Share the desktop plugin
 
 Share the repository link with your colleague. After cloning it and installing

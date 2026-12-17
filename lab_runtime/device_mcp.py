@@ -73,9 +73,17 @@ def device_server(owner):
         return await asyncio.to_thread(owner.call, "capture", args)
 
     @server.tool
-    async def capture_raw_pair(run_id: str) -> dict:
+    async def capture_raw_pair(run_id: str, exposure_stops: int | None = None) -> dict:
         """Acquire two fresh lab camera images at the current position."""
-        return await asyncio.to_thread(owner.call, "capture_raw_pair", {"run_id": run_id})
+        args = {"run_id": run_id}
+        if exposure_stops is not None:
+            args["exposure_stops"] = exposure_stops
+        return await asyncio.to_thread(owner.call, "capture_raw_pair", args)
+
+    @server.tool
+    async def camera_exposure_status() -> dict:
+        """Read exposure capabilities and the current setting for the assigned camera pair."""
+        return await asyncio.to_thread(owner.call, "camera_exposure_status", {})
 
     @server.tool
     async def stop_channel(channel: int) -> dict:

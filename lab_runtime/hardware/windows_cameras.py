@@ -1,6 +1,7 @@
 """Inventory Windows cameras and read the assigned external lab pair."""
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -56,16 +57,46 @@ def assigned_pair_present(cameras, ids):
     return all(identity.casefold() in available for identity in ids)
 
 
-def capture_external_pair(ids, directory):
+def _camera_command(ids, arguments):
     if not assigned_pair_present(list_cameras(), ids):
         raise ValueError("Select the two connected external A4tech PnP IDs in LAB_CAMERA_1 and LAB_CAMERA_2.")
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     helper = Path(__file__).with_name("windows_capture_pair.ps1")
     result = subprocess.run(
         [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-File", str(helper), "-FirstId", ids[0], "-SecondId", ids[1], "-Directory", str(directory.resolve())],
-        capture_output=True, timeout=35, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+         "-File", str(helper), "-FirstId", ids[0], "-SecondId", ids[1], *arguments],
+        capture_output=True, timeout=90, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace")[:1000] or "The external pair could not be read.")
     return json.loads(result.stdout)
+
+
+def _exposure_arguments(ids, targets):
+    if not isinstance(targets, dict) or len(ids) != 2 or set(targets) != set(ids) or not all(
+        type(v) in (float, int) and math.isfinite(v) for v in targets.values()
+    ):
+        raise ValueError("Supply a finite exposure for each assigned camera ID.")
+    return ["-FirstExposure", str(targets[ids[0]]), "-SecondExposure", str(targets[ids[1]])]
+
+
+def capture_external_pair(ids, directory, exposure_targets=None):
+    arguments = ["-Directory", str(directory.resolve())]
+    if exposure_targets is not None:
+        arguments.extend(["-Operation", "Replay", *_exposure_arguments(ids, exposure_targets)])
+    return _camera_command(ids, arguments)
+
+
+def external_exposure_status(ids):
+    return _camera_command(ids, ["-Operation", "Status"])
+
+
+def adjust_external_exposure(ids, stops=1, directory=None, baseline_targets=None):
+    if type(stops) is not int or not 1 <= stops <= 4:
+        raise ValueError("Choose one to four stops of exposure reduction.")
+    arguments = ["-Operation", "Lower", "-Stops", str(stops)]
+    if directory is not None:
+        arguments.extend(["-Directory", str(directory.resolve())])
+    if baseline_targets is not None:
+        arguments.extend(["-UseBaseline", *_exposure_arguments(ids, baseline_targets)])
+    return _camera_command(ids, arguments)

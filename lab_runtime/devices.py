@@ -1155,6 +1155,8 @@ class Devices:
                 return {"previous_profile": profile, "mesh_active": False}
             if name == "capture_raw_pair":
                 return self.camera.capture_raw_pair(args)
+            if name == "camera_exposure_status":
+                return self.camera.exposure_status()
             if name == "capture":
                 pair = self._capture(args)
                 matched = [d for d in pair.get("drops", []) if d.get("status") == "matched" and d.get("center_xy")]

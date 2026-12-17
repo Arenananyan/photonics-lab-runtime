@@ -26,6 +26,7 @@ from .vision_vendor.registration import (
 from .vision_vendor.slide_drops import detect_drops, ellipse_kernel
 from .hardware.windows_cameras import list_cameras as windows_cameras
 from .hardware.windows_cameras import assigned_pair_present, capture_external_pair
+from .hardware import windows_cameras as windows_driver
 
 VENDOR = Path(__file__).with_name("vision_vendor")
 _COMPILER_LOCK = threading.Lock()
@@ -402,6 +403,46 @@ class Camera:
         self._inventory_until = 0.0
         self._inventory = {}
 
+    def _exposure_targets(self, ids):
+        path = self.data_dir / "camera-exposure.json"
+        if not path.is_file():
+            return {}
+        saved = json.loads(path.read_bytes())
+        targets = saved["exposure_targets"]
+        if saved["mode"] != self.mode or set(ids) != set(targets):
+            return {}
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in targets.values()):
+            raise ValueError("Invalid saved camera exposure settings.")
+        return targets
+
+    def _save_exposure(self, targets):
+        self.data_dir.mkdir(exist_ok=True, parents=True)
+        with tempfile.NamedTemporaryFile("w", delete=False, dir=self.data_dir, encoding="utf-8") as f:
+            target = Path(f.name)
+            json.dump({"mode": self.mode, "exposure_targets": targets}, f, allow_nan=False)
+        try:
+            target.replace(self.data_dir / "camera-exposure.json")
+        finally:
+            target.unlink(missing_ok=True)
+
+    @staticmethod
+    def _simulation_controls(ids, targets):
+        return [{"id": identity, "supported": True, "min_log2_s": -13, "max_log2_s": -1, "step_log2_s": 1,
+                 "value_log2_s": targets.get(identity, -5), "auto": identity not in targets} for identity in ids]
+
+    def exposure_status(self):
+        with self.lock:
+            ids = ["sim-left", "sim-right"] if self.mode == "simulation" else camera_ids()
+            targets = self._exposure_targets(ids)
+            if self.mode == "simulation":
+                status = {"cameras": self._simulation_controls(ids, targets)}
+            elif platform.system() == "Windows":
+                status = windows_driver.external_exposure_status(ids)
+            else:
+                return {"mode": self.mode, "supported": False, "camera_ids": ids,
+                        "message": "Camera exposure control is available on Windows and in simulation."}
+            return {**status, "mode": self.mode, "camera_ids": ids, "selected_targets": targets}
+
     def status(self):
         if self.mode == "simulation":
             return {
@@ -474,6 +515,9 @@ class Camera:
         run_id = args.get("run_id")
         if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", run_id):
             raise ValueError("Invalid run ID.")
+        stops = args.get("exposure_stops")
+        if stops is not None and (type(stops) is not int or not 1 <= stops <= 4):
+            raise ValueError("Lower exposure by 1 to 4 stops.")
         with self.lock:
             capture_id = uuid.uuid4().hex
             parent = self.data_dir / "runs" / run_id / "captures"
@@ -486,15 +530,34 @@ class Camera:
                 suffix = "png"
                 if self.mode == "simulation":
                     ids = ["sim-left", "sim-right"]
+                    targets = self._exposure_targets(ids)
+                    meta = {"frame_times": [started, started]}
+                    if stops is not None:
+                        new_targets = {ident: max(-13, targets.get(ident, -5) - stops) for ident in ids}
+                        if any(new_targets[ident] >= targets.get(ident, -5) for ident in ids):
+                            raise ValueError("A camera is already at minimum exposure.")
+                        targets = new_targets
+                    if targets:
+                        meta.update(cameras=self._simulation_controls(ids, targets), exposure_targets=targets)
                     frames, _ = simulation_frames("observation", 0, "mixed", [120, 100])
-                    for i, frame in enumerate(frames, 1):
+                    for i, (ident, frame) in enumerate(zip(ids, frames, strict=True), 1):
+                        if targets:
+                            frame = cv2.convertScaleAbs(frame, alpha=2.0 ** (targets[ident] + 5))
                         if not cv2.imwrite(str(directory / f"camera-{i}.png"), frame):
                             raise OSError("Could not save simulated frame.")
-                    meta = {"frame_times": [started, started]}
                 elif self.mode == "hardware" and platform.system() == "Windows":
                     suffix = "jpg"
-                    meta = capture_external_pair(ids, directory)
+                    targets = self._exposure_targets(ids)
+                    if stops is not None:
+                        meta = windows_driver.adjust_external_exposure(ids, stops=stops, directory=directory,
+                                                                     baseline_targets=targets or None)
+                    elif targets:
+                        meta = capture_external_pair(ids, directory, exposure_targets=targets)
+                    else:
+                        meta = capture_external_pair(ids, directory)
                 elif self.mode == "hardware" and platform.system() == "Darwin":
+                    if stops is not None:
+                        raise ValueError("Camera exposure control is available on Windows and in simulation.")
                     if not all(ids) or ids[0] == ids[1]:
                         raise ValueError("Select two distinct camera IDs.")
                     meta = self._native(["capture", *ids, str(directory)], 35)
@@ -519,8 +582,20 @@ class Camera:
                 }
                 if "system_relative_ticks_100ns" in meta:
                     record["system_relative_ticks_100ns"] = meta["system_relative_ticks_100ns"]
+                if stops is not None or meta.get("exposure_targets"):
+                    selected = meta["exposure_targets"]
+                    if (set(selected) != set(ids) or len(meta["cameras"]) != 2 or
+                            [cam["id"] for cam in meta["cameras"]] != ids or
+                            any(cam["auto"] is not False or cam["value_log2_s"] != selected[cam["id"]]
+                                for cam in meta["cameras"])):
+                        raise ValueError("Could not verify manual exposure on both assigned cameras.")
+                    record["exposure"] = {"cameras": meta["cameras"], "targets_log2_s": selected}
+                    if stops is not None:
+                        record["exposure"]["requested_reduction_stops"] = stops
                 (directory / "evidence.json").write_text(json.dumps(record, allow_nan=False))
                 directory.replace(final)
+                if stops is not None:
+                    self._save_exposure(selected)
                 return record
 
     def _capture(self, args):

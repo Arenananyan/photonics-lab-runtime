@@ -12,7 +12,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -29,6 +29,7 @@ from mcp_types import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from .camera_targets import CaptureID, DropletRims, GlassCorners, measure_saved_targets
 from .cycle import CycleSpeeds, CycleSteps, DropletRecipe, DropletSettings, XY
 from .manual_motion import ToolName, ToolTarget, parse_manual_motion
 from .manual_pump import incomplete_pump_command, pump_command
@@ -36,6 +37,7 @@ from .runner import CYCLE_PROTOCOLS, TERMINAL, can_delete_chat, commissioned_cha
 from .science import compact
 
 STATIC = Path(__file__).with_name("static")
+ExposureStops = Annotated[int, Field(strict=True, ge=1, le=4)]
 
 
 class Command(BaseModel):
@@ -80,6 +82,7 @@ class Command(BaseModel):
     speeds: CycleSpeeds | None = None
     droplet_settings: DropletSettings | None = None
     target: ToolTarget | None = None
+    exposure_stops: ExposureStops | None = None
 
 
 DESK_COMMAND = re.compile(
@@ -153,6 +156,8 @@ class Service:
     def act(self, cmd, *, require_speeds=False):
         r = self.runner
         action = cmd.action
+        if cmd.exposure_stops is not None and action != "capture_camera_pair":
+            raise ValueError("Exposure adjustment belongs to a camera-pair capture.")
         if action in ("chat", "create"):
             text = (cmd.message if action == "chat" else cmd.goal).casefold().strip(" .։!?")
             if stop := re.fullmatch(r"pump ([1-4]) off", text):
@@ -327,7 +332,9 @@ class Service:
             goal = f"{cmd.target.tool} · X{cmd.target.x:g} Y{cmd.target.y:g} Z{cmd.target.z:g} mm"
             run = r.create(goal, cmd.language, protocol="manual_move", motion=motion, speeds=cmd.speeds)
         elif action == "capture_camera_pair":
-            run = r.create("Capture a camera pair", cmd.language, protocol=action)
+            goal = (f"Capture a camera pair at {cmd.exposure_stops} EV lower exposure"
+                    if cmd.exposure_stops is not None else "Capture a camera pair")
+            run = r.create(goal, cmd.language, protocol=action, exposure_stops=cmd.exposure_stops)
         elif action == "custom_cycle":
             if not cmd.steps:
                 raise ValueError("Provide the ordered cycle steps to preview.")
@@ -465,18 +472,18 @@ def experiment_server(service):
         target = ToolTarget(tool=tool, x=x, y=y, z=z)
         return await start_with_settings(Command(action="head_move", target=target, speeds=speeds, language=language), ctx)
 
-    @mcp.tool
-    def capture_camera_pair() -> ToolResult:
-        """Take fresh pictures with both assigned lab cameras at the current position;
-        neither moves the stage nor dispenses. Read the returned image paths and timing
-        evidence. Use capture_registered_pair for a calibrated scientific observation."""
-        result = service.act(Command(action="capture_camera_pair"))
+    def captured_images(exposure_stops=None):
+        result = service.act(Command(action="capture_camera_pair", exposure_stops=exposure_stops))
         run = result["run"]
         if run["status"] != "completed":
-            return ToolResult(structured_content=result)
+            return ToolResult(content=[run.get("question") or run["status"]], structured_content=result,
+                              is_error=exposure_stops is not None and run["status"] == "stopped")
         pair = run["observations"][0]
-        contents = [json.dumps({"run_id": run["id"], "mode": run["mode"], "images": pair["images"],
-                                "registered": pair["registered"], "frame_times": pair["frame_times"]})]
+        evidence = {"run_id": run["id"], "mode": run["mode"], "images": pair["images"],
+                    "registered": pair["registered"], "frame_times": pair["frame_times"]}
+        if "exposure" in pair:
+            evidence["exposure"] = pair["exposure"]
+        contents = [json.dumps(evidence)]
         directory = service.runner.root / "runs" / run["id"] / "captures" / pair["capture_id"]
         for relative in pair["images"]:
             path = (service.runner.root / relative).resolve(strict=True)
@@ -484,6 +491,44 @@ def experiment_server(service):
                 raise ValueError("Unexpected camera artifact path.")
             contents.append(Image(path=path))
         return ToolResult(content=contents, structured_content=result)
+
+    @mcp.tool
+    def capture_camera_pair() -> ToolResult:
+        """Take fresh pictures with both assigned lab cameras at the current position;
+        neither moves the stage nor dispenses. Read the returned image paths and timing
+        evidence. Use capture_registered_pair for a calibrated scientific observation."""
+        return captured_images()
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
+    def camera_exposure_status() -> dict:
+        """Read current exposure and driver-supported controls for both assigned cameras
+        while the lab is idle. Use the returned device identities and units."""
+        runner = service.runner
+        with runner.store.lock:
+            runner.require_idle_lab()
+            return runner.devices.call("camera_exposure_status", {})
+
+    @mcp.tool(annotations={"idempotentHint": False, "openWorldHint": False})
+    def set_camera_exposure(stops: ExposureStops = 1) -> ToolResult:
+        """Lower both assigned cameras' exposure by 1 to 4 stops and capture a fresh raw
+        pair in the same session. Each call requests a relative adjustment. Inspect the
+        returned images and per-camera readback before another adjustment. Run while
+        the lab is idle. The stage stays in position and pumps stay off."""
+        return captured_images(stops)
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
+    def measure_camera_targets(run_id: CaptureID, capture_id: CaptureID,
+                               glass_corners_px: GlassCorners | None = None,
+                               droplet_rims_px: DropletRims | None = None) -> ToolResult:
+        """Find the glass and apparent droplet centers in an archived raw camera pair. Return
+        bed XY in mm, both camera estimates, their disagreement, and numbered review images.
+        Omit pixel inputs for automatic detection. For visual review you can supply four glass
+        corners around each perimeter and sample each visible outer liquid rim in the two
+        original images (x right, y down). An empty rim list measures glass only. Check the
+        images before using matched targets in preview_cycle; approval is separate."""
+        result, images = measure_saved_targets(service.runner, run_id, capture_id, glass_corners_px, droplet_rims_px)
+        return ToolResult(content=[json.dumps(result), *(Image(data=im, format="jpeg") for im in images)],
+                          structured_content=result)
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
     def list_experiments() -> dict:

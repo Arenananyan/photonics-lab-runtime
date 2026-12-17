@@ -158,7 +158,11 @@ class Runner:
                     run["ticket"] = None
                     if stage == "prepare_motion":
                         run.update(stage="plan", plan=None)
-                    if stage in PHYSICAL:
+                    if run.get("exposure_stops") and stage == "plan":
+                        # A relative exposure change may already have reached the cameras.
+                        run.update(status="stopped", next_due=None,
+                                   question="Exposure adjustment interrupted. Read camera_exposure_status before a new adjustment.")
+                    elif stage in PHYSICAL:
                         run.update(
                             status="blocked",
                             uncertain=stage,
@@ -249,7 +253,18 @@ class Runner:
         for f in self.file_locks:
             f.close()
 
-    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None):
+    def require_idle_lab(self):
+        """Called while holding the store lock, before reserving or accessing idle equipment."""
+        for existing in self.store.runs():
+            if existing["status"] == "desk_open":
+                raise ValueError(
+                    "Instrument controls are using the lab. Return to instrument controls "
+                    "or end the instrument session to start a new experiment."
+                )
+            if existing["status"] not in TERMINAL or existing.get("ticket") or existing.get("uncertain"):
+                raise ValueError("The lab is reserved. Finish or stop the active experiment before starting another.")
+
+    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None):
         goal = str(goal or "").strip()
         if (
             not goal
@@ -291,6 +306,10 @@ class Runner:
         )
         if motion is not None:
             run["motion_request"] = motion
+        if exposure_stops is not None:
+            if protocol != "capture_camera_pair" or type(exposure_stops) is not int or not 1 <= exposure_stops <= 4:
+                raise ValueError("Camera exposure adjustment requires a camera capture and 1 to 4 whole stops.")
+            run["exposure_stops"] = exposure_stops
         if speeds is not None:
             run["speeds"] = CycleSpeeds.model_validate(speeds).model_dump()
         if protocol == "workbench":
@@ -315,16 +334,7 @@ class Runner:
         if source_pair:
             run["source_pair"] = source_pair
         with self.store.tx():
-            for existing in self.store.runs():
-                if existing["status"] == "desk_open":
-                    raise ValueError(
-                        "Instrument controls are using the lab. Return to instrument controls "
-                        "or end the instrument session to start a new experiment."
-                    )
-                if existing["status"] not in TERMINAL or existing.get("ticket") or existing.get("uncertain"):
-                    raise ValueError(
-                        "The lab is reserved. Finish or stop the active experiment before starting another."
-                    )
+            self.require_idle_lab()
             self.save(
                 run,
                 "created",
@@ -596,7 +606,10 @@ class Runner:
                     current["ticket"] = None
                     if stage == "prepare_motion":
                         current.update(stage="plan", plan=None)
-                    if stage in PHYSICAL or current["status"] not in TERMINAL:
+                    if r.get("exposure_stops") and stage == "plan":
+                        current.update(status="stopped", next_due=None,
+                                       question=f"{err}. Read camera_exposure_status before a new adjustment.")
+                    elif stage in PHYSICAL or current["status"] not in TERMINAL:
                         current.update(
                             status="blocked",
                             question=str(err),
@@ -633,7 +646,10 @@ class Runner:
         inspection = r.get("protocol") in ("detect_glass", "detect_drops")
         preview_options = {key: r[key] for key in ("speeds", "droplet_settings") if key in r}
         if stage == "plan" and r["protocol"] == "capture_camera_pair":
-            pair = self.devices.call("capture_raw_pair", {"run_id": rid})
+            request = {"run_id": rid}
+            if "exposure_stops" in r:
+                request["exposure_stops"] = r["exposure_stops"]
+            pair = self.devices.call("capture_raw_pair", request)
             return {"status": "completed", "next_due": None,
                     "observations": [{**pair, "kind": "observation"}],
                     "report": {"mode": self.mode, "observations": 1, "summary": "Captured a camera pair."}}, pair

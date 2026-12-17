@@ -9,11 +9,40 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from lab_runtime.hardware.windows_cameras import assigned_pair_present, list_cameras
+from lab_runtime.hardware.windows_cameras import (
+    adjust_external_exposure, assigned_pair_present, capture_external_pair, external_exposure_status, list_cameras,
+)
 from lab_runtime.optics import Camera
 
 
 class WindowsCameraInventory(unittest.TestCase):
+    @patch("lab_runtime.hardware.windows_cameras._camera_command")
+    def test_exposure_replay_and_repeated_lowering_address_physical_camera_ids(self, command):
+        ids = ["camera-B", "camera-A"]
+        targets = {"camera-A": -9, "camera-B": -7}
+        path = Path("pair")
+        adjust_external_exposure(ids, 2, path, baseline_targets=targets)
+        command.assert_called_once_with(ids, ["-Operation", "Lower", "-Stops", "2",
+            "-Directory", str(path.resolve()), "-UseBaseline", "-FirstExposure", "-7", "-SecondExposure", "-9"])
+        capture_external_pair(ids, path, targets)
+        command.assert_called_with(ids, ["-Directory", str(path.resolve()), "-Operation", "Replay",
+                                        "-FirstExposure", "-7", "-SecondExposure", "-9"])
+        external_exposure_status(ids)
+        command.assert_called_with(ids, ["-Operation", "Status"])
+        capture_external_pair(ids, path)
+        command.assert_called_with(ids, ["-Directory", str(path.resolve())])
+        command.reset_mock()
+        for stops in (True, -1, 0, 5, 1.5):
+            with self.assertRaises(ValueError):
+                adjust_external_exposure(ids, stops)
+        for saved in ({"camera-A": -4}, {"camera-A": -4, "bad": -3},
+                      {"camera-A": True, "camera-B": -3}, {"camera-A": -4, "camera-B": float("nan")}):
+            with self.assertRaises(ValueError):
+                adjust_external_exposure(ids, baseline_targets=saved)
+            with self.assertRaises(ValueError):
+                capture_external_pair(ids, path, saved)
+        command.assert_not_called()
+
     def test_only_distinct_assigned_external_a4tech_ids_are_eligible(self):
         prefix = "USB\\VID_09DA&PID_2695&MI_00\\"
         ids = [prefix + "a", prefix + "b"]
