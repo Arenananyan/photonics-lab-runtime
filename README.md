@@ -2,6 +2,10 @@
 
 A Mac-owned experiment service shared by the bilingual operator website and Codex. The first experiment follows the visible footprint of a single drying drop. A Scientist proposes an observation strategy and limits, then chooses when to sample, ask a question, or finish. The service stores images, measurements, decisions, and approvals independently of the browser.
 
+## Project co-authors
+
+[Aren Ananyan](https://github.com/Arenananyan) and [Yerem](https://github.com/haknuza).
+
 ## Run the simulation
 
 Use Python 3.12 or newer and a signed-in Codex CLI. On the lab Mac:

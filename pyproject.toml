@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "photonics-lab-runtime"
 version = "0.1.0"
+authors = [{ name = "Aren Ananyan" }, { name = "Yerem" }]
 description = "An independent, durable experiment service for the PhotonicsAI lab"
 requires-python = ">=3.12"
 dependencies = [
