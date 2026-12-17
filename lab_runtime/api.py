@@ -29,10 +29,10 @@ from mcp_types import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from .cycle import CycleSpeeds, CycleSteps, XY
+from .cycle import CycleSpeeds, CycleSteps, DropletRecipe, DropletSettings, XY
 from .manual_motion import ToolName, ToolTarget, parse_manual_motion
 from .manual_pump import incomplete_pump_command, pump_command
-from .runner import CYCLE_PROTOCOLS, TERMINAL, can_delete_chat
+from .runner import CYCLE_PROTOCOLS, TERMINAL, can_delete_chat, commissioned_channel
 from .science import compact
 
 STATIC = Path(__file__).with_name("static")
@@ -78,6 +78,7 @@ class Command(BaseModel):
     capture_id: str | None = Field(None, pattern="^[a-f0-9]{32}$")
     steps: CycleSteps | None = None
     speeds: CycleSpeeds | None = None
+    droplet_settings: DropletSettings | None = None
     target: ToolTarget | None = None
 
 
@@ -88,6 +89,49 @@ DESK_COMMAND = re.compile(
     r"position raman probe|move pump to glass|dispense water drop|run demo|start demo|"
     r"pump [1-4] (?:run .+|off|pulse .+|on)|return without pulse)"
 )
+
+
+def speed_request(language):
+    question = ("Ի՞նչ արագություններ օգտագործել այս փորձի համար՝ XY շարժման և Z բարձրացման կամ իջեցման համար (մմ/վ)։"
+                if language == "hy" else "What XY travel speed and Z lift/lower speed should this run use, in mm/s?")
+    return {"speeds_required": True, "message": question}
+
+
+def run_setup_request(cmd, action, mode, require_speeds):
+    """Return missing inputs for this run before reserving any equipment."""
+    if action == "four_pump_cycle":
+        channels = {1, 2, 3, 4}
+    elif action == "custom_cycle":
+        channels = {s.channel for s in cmd.steps or [] if s.action in ("pump", "droplet")}
+    elif action == "manual_pump" and cmd.channel is not None:
+        channels = {cmd.channel}
+    elif action == "create" and parse_manual_motion(cmd.goal, cmd.language) is None:
+        if re.fullmatch(r"(?:(?:(?:acquire|record|measure|collect|take) (?:a |the )?)?(?:raman )?(?:spectrum|spectra)"
+                        r"|(?:(?:գրանցիր|չափիր|ստացիր) )?(?:ռամանի? )?սպեկտր[ըի]?)",
+                        cmd.goal.casefold().strip(" .։!?")):
+            message = ("Ռամանի սպեկտրի գրանցումը դեռ հասանելի չէ։" if cmd.language == "hy"
+                       else "Raman spectrum acquisition is currently unavailable.")
+            return {"unavailable": "spectrum_acquisition", "message": message}
+        channels = {commissioned_channel(mode)}
+    else:
+        channels = set()
+    supplied = {int(channel) for channel in cmd.droplet_settings or {}}
+    if action in ("create", "four_pump_cycle", "custom_cycle", "manual_pump") and supplied - channels:
+        raise ValueError("Supply one-droplet settings only for pumps used in this experiment.")
+    missing = sorted(channels - supplied)
+    hy = cmd.language == "hy"
+    request = {}
+    if missing:
+        numbers = ", ".join(map(str, missing))
+        question = (f"Այս փորձի համար նշիր յուրաքանչյուր պոմպի ({numbers}) նյութը, մեկ կաթիլի "
+                    "հզորությունը (%) և իմպուլսի տևողությունը (վ)։" if hy else
+                    f"For each pump ({numbers}), what material is loaded, and what power (%) and pulse duration "
+                    "(seconds) dispense one droplet for this experiment?")
+        request.update(droplet_settings_required=True, channels=missing, droplet_message=question, message=question)
+    if cmd.speeds is None and (action in CYCLE_PROTOCOLS or action == "head_move" or
+                               (require_speeds and action in ("create", "rehearsal"))):
+        request.update(speed_request(cmd.language))
+    return request
 
 
 class Service:
@@ -130,7 +174,8 @@ class Service:
                         reply = r.devices.call("stop_channel", {"channel": channel})
                         return {"device": reply, "message": f"Pump {channel} stopped."}
             if text in {"four pump cycle", "four-pump cycle", "չորս պոմպերի ցիկլ", "չորս պոմպի ցիկլ"}:
-                return self.act(Command(action="four_pump_cycle", language=cmd.language, speeds=cmd.speeds))
+                return self.act(Command(action="four_pump_cycle", language=cmd.language, speeds=cmd.speeds,
+                                        droplet_settings=cmd.droplet_settings))
             if DESK_COMMAND.fullmatch(text):
                 return self.instrument_request(cmd.language, text)
             if text in {"pump status", "pump firmware", "printer status", "position", "դիրք", "տպիչի դիրքը"}:
@@ -150,22 +195,19 @@ class Service:
             elif text in {"pump off", "all pumps off", "անջատիր պոմպերը"}:
                 action = "all_off"
             elif params := pump_command(text):
-                return self.act(Command(action="manual_pump", language=cmd.language, **params))
+                return self.act(Command(action="manual_pump", language=cmd.language,
+                                        droplet_settings=cmd.droplet_settings, **params))
             elif incomplete_pump_command(text):
                 raise ValueError("Ընտրիր ալիքը, հզորությունն ու տևողությունը / Choose channel, power and duration. E.g. pump 2 50% 1s")
-        speed_question = (
-            "Ի՞նչ արագություններ օգտագործել այս փորձի համար՝ XY շարժման և Z բարձրացման կամ իջեցման համար (մմ/վ)։"
-            if cmd.language == "hy" else
-            "What XY travel speed and Z lift/lower speed should this run use, in mm/s?"
-        )
-        if cmd.speeds is None and (action in CYCLE_PROTOCOLS or action == "head_move" or
-                                   (require_speeds and action in ("create", "rehearsal"))):
-            return {"speeds_required": True, "message": speed_question}
+        setup = run_setup_request(cmd, action, r.mode, require_speeds)
+        if setup:
+            return setup
         if action == "manual_pump":
             if None in (cmd.channel, cmd.power_pct, cmd.seconds) or not cmd.power_pct:
                 raise ValueError("Select a pump, nonzero power and duration.")
             goal = f"{'Պոմպ' if cmd.language == 'hy' else 'Pump'} {cmd.channel} · {cmd.power_pct}% · {cmd.seconds:g} s"
             return {"run": r.create(goal, cmd.language, protocol=action,
+                    droplet_settings=cmd.droplet_settings,
                     pump_request={"pump_channel": cmd.channel, "power_pct": cmd.power_pct, "seconds": cmd.seconds})}
         if action in ("detect_glass", "detect_drops"):
             source = None
@@ -179,7 +221,7 @@ class Service:
                     source = [Path(pair["images"][0]).parts[1], pair["capture_id"]]
             names = {"detect_glass": ("Detect glass", "Գտնել ապակին"), "detect_drops": ("Detect drops", "Գտնել կաթիլները")}
             if not source and require_speeds and cmd.speeds is None:
-                return {"speeds_required": True, "message": speed_question}
+                return speed_request(cmd.language)
             return {"run": r.create(names[action][cmd.language == "hy"], cmd.language, protocol=action,
                                     source_pair=source, speeds=cmd.speeds)}
         if action == "chat":
@@ -226,7 +268,8 @@ class Service:
                 params = pump_command(intent["text"])
                 if not params:
                     raise ValueError("Select channel, power and duration in the pump controls.")
-                result = self.act(Command(action=selected, language=cmd.language, **params))
+                result = self.act(Command(action=selected, language=cmd.language,
+                                          droplet_settings=cmd.droplet_settings, **params))
             elif selected in ("review", "explain", "inspect"):
                 if selected == "review" and snap:
                     text = "Review the displayed route and dose, then approve the current revision."
@@ -248,8 +291,11 @@ class Service:
                         answer=cmd.message,
                         language=cmd.language,
                         speeds=cmd.speeds,
+                        droplet_settings=cmd.droplet_settings,
                     )
                 )
+            if result.get("droplet_settings_required") or result.get("speeds_required"):
+                return result
             rid = (result.get("run") or {}).get("id") or cmd.run_id
             if rid:
                 with r.store.tx():
@@ -268,10 +314,12 @@ class Service:
         if action == "all_off":
             return {"device": r.all_off(), "message": "All-off command processed."}
         if action == "create":
-            return {"run": r.create(cmd.goal, cmd.language, cmd.scenario, speeds=cmd.speeds)}
+            return {"run": r.create(cmd.goal, cmd.language, cmd.scenario, speeds=cmd.speeds,
+                                    droplet_settings=cmd.droplet_settings)}
         if action == "four_pump_cycle":
             goal = "Չորս պոմպերի ցիկլ" if cmd.language == "hy" else "Four-pump cycle"
-            return {"run": r.create(goal, cmd.language, protocol=action, speeds=cmd.speeds)}
+            return {"run": r.create(goal, cmd.language, protocol=action, speeds=cmd.speeds,
+                                    droplet_settings=cmd.droplet_settings)}
         if action == "head_move":
             if cmd.target is None:
                 raise ValueError("Specify a tool and its target.")
@@ -284,7 +332,8 @@ class Service:
             if not cmd.steps:
                 raise ValueError("Provide the ordered cycle steps to preview.")
             goal = "Փորձի քայլեր" if cmd.language == "hy" else "Custom experiment cycle"
-            run = r.create(goal, cmd.language, protocol=action, steps=cmd.steps, speeds=cmd.speeds)
+            run = r.create(goal, cmd.language, protocol=action, steps=cmd.steps, speeds=cmd.speeds,
+                           droplet_settings=cmd.droplet_settings)
         if action in ("head_move", "capture_camera_pair", "custom_cycle"):
             r.tick(initial_run=run["id"])
             return {"run": r.store.snapshot(run["id"]), "review_path": f"/?run={run['id']}"}
@@ -317,9 +366,11 @@ def cycle_review_text(plan, language):
         number = route["step_index"] + 1
         if action == "lift":
             title = "Բարձրացում" if hy else "Clearance lift"
-        elif action == "pump":
+        elif action in ("pump", "droplet"):
             dose = route["dose_after_arrival"]
             title = f"{'Պոմպ' if hy else 'Pump'} {dose['channel']}"
+            if action == "droplet":
+                title += " · " + ("մեկ կաթիլ" if hy else "one droplet")
         elif action == "capture":
             title = "Ստերեո նկարահանում" if hy else "Capture a stereo pair after arrival"
         elif action == "move":
@@ -333,42 +384,63 @@ def cycle_review_text(plan, language):
         for point, speed in zip(route["waypoints"], route["speeds_mm_s"], strict=True):
             poses.append(" / ".join(f"{axis:g}" for axis in point) + f" ({speed:g} mm/s)")
         lines.append(f"  {'Տպիչ' if hy else 'Printer'} XYZ (mm) " + " → ".join(poses))
-        if action == "pump":
+        if action in ("pump", "droplet"):
             lines.append(f"  {'Ժամանումից հետո' if hy else 'After arrival'} · {dose['power_pct']}% · {dose['seconds']:g} s")
+    for channel, recipe in sorted(plan.get("droplet_settings", {}).items()):
+        label = "Մեկ կաթիլ" if hy else "One-droplet settings"
+        lines.append(f"{label} · {'Պոմպ' if hy else 'Pump'} {channel} · {recipe['material']} · "
+                     f"{recipe['power_pct']}% · {recipe['seconds']:g} s")
     return "\n".join(lines)
 
 
 def experiment_server(service):
     mcp = FastMCP("PhotonicsAI Experiments")
 
-    async def start_with_speeds(cmd, ctx):
-        # Ask before reserving the lab. Clients without form support can ask in
-        # chat and resubmit the same preview with the operator's two values.
+    async def start_with_settings(cmd, ctx):
         result = await asyncio.to_thread(service.act, cmd, require_speeds=True)
-        if not result.get("speeds_required"):
+        forms = {}
+        if result.get("speeds_required"):
+            forms["speeds"] = (result["message"], CycleSpeeds)
+        for channel in result.get("channels", []):
+            question = (f"Պոմպ {channel}․ ի՞նչ նյութ է լցված, և ի՞նչ հզորություն (%) ու տևողություն (վ) են "
+                        "պետք մեկ կաթիլի համար այս փորձի ընթացքում։" if cmd.language == "hy" else
+                        f"Pump {channel} · What material is loaded, and what power (%) and pulse duration "
+                        "(seconds) dispense one droplet for this experiment?")
+            forms[str(channel)] = (question, DropletRecipe)
+        if not forms:
             return result
-        question = result["message"]
+        if not getattr(ctx.session.client_capabilities, "elicitation", None):
+            return result
+        answers = {}
         if ctx._is_modern_protocol():
-            key = "speeds_" + hashlib.sha256(cmd.model_dump_json().encode()).hexdigest()[:24]
-            response = (ctx.input_responses or {}).get(key)
-            if response is None:
-                return InputRequiredResult(input_requests={
-                    key: ElicitRequest(params=ElicitRequestFormParams(
-                        message=question, requested_schema=CycleSpeeds.model_json_schema()
-                    ))
-                })
-            if not isinstance(response, ElicitResult) or response.action != "accept":
-                return {"cancelled": True}
-            speeds = CycleSpeeds.model_validate(response.content)
+            request_id = hashlib.sha256(cmd.model_dump_json().encode()).hexdigest()[:24]
+            requests = {}
+            for field, (question, model) in forms.items():
+                key = f"{field}_{request_id}"
+                response = (ctx.input_responses or {}).get(key)
+                if response is None:
+                    requests[key] = ElicitRequest(params=ElicitRequestFormParams(
+                        message=question, requested_schema=model.model_json_schema()))
+                elif isinstance(response, ElicitResult) and response.action == "accept":
+                    answers[field] = model.model_validate(response.content)
+                else:
+                    return {"cancelled": True}
+            if requests:
+                return InputRequiredResult(input_requests=requests)
         else:
-            try:
-                response = await ctx.elicit(question, response_type=CycleSpeeds)
-            except Exception:
-                return result
-            if response.action != "accept":
-                return {"cancelled": True}
-            speeds = CycleSpeeds.model_validate(response.data)
-        return await asyncio.to_thread(service.act, cmd.model_copy(update={"speeds": speeds}), require_speeds=True)
+            for field, (question, model) in forms.items():
+                try:
+                    response = await ctx.elicit(question, response_type=model)
+                except Exception:
+                    # Clients without forms can ask in chat and submit this preview again.
+                    return result
+                if response.action != "accept":
+                    return {"cancelled": True}
+                answers[field] = model.model_validate(response.data)
+        speeds = answers.pop("speeds", cmd.speeds)
+        settings = {**(cmd.droplet_settings or {}), **answers}
+        ready = cmd.model_copy(update={"speeds": speeds, "droplet_settings": settings or None})
+        return await asyncio.to_thread(service.act, ready, require_speeds=True)
 
     @mcp.tool
     def lab_status() -> dict:
@@ -391,7 +463,7 @@ def experiment_server(service):
         at absolute printer Z, all in mm. Ask for this move's XY/Z speeds. The head
         stays at the target after approval and movement. Pumps stay off."""
         target = ToolTarget(tool=tool, x=x, y=y, z=z)
-        return await start_with_speeds(Command(action="head_move", target=target, speeds=speeds, language=language), ctx)
+        return await start_with_settings(Command(action="head_move", target=target, speeds=speeds, language=language), ctx)
 
     @mcp.tool
     def capture_camera_pair() -> ToolResult:
@@ -426,10 +498,13 @@ def experiment_server(service):
 
     @mcp.tool
     async def create_experiment(goal: str, ctx: Context, language: Literal["en", "hy"] = "en",
-                                speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
-        """Prepare a scientific plan or manual move with this run's operator-selected speeds.
-        Omit speeds to ask the operator. Use preview_cycle for ordered equipment steps."""
-        return await start_with_speeds(Command(action="create", goal=goal, language=language, speeds=speeds), ctx)
+                                speeds: CycleSpeeds | None = None,
+                                droplet_settings: DropletSettings | None = None) -> dict | InputRequiredResult:
+        """Prepare a scientific plan or manual move. Ask for speeds and for each participating
+        pump's material and one-droplet settings anew, including repeats. Omit these fields
+        to collect them here. Use preview_cycle for ordered equipment steps."""
+        return await start_with_settings(Command(action="create", goal=goal, language=language, speeds=speeds,
+                                                 droplet_settings=droplet_settings), ctx)
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
     def inspect_experiment(run_id: str) -> dict:
@@ -463,6 +538,7 @@ def experiment_server(service):
                     "target_xy",
                     "routes",
                     "dose",
+                    "droplet_settings",
                     "limits",
                     "delegated",
                 )
@@ -552,50 +628,58 @@ def experiment_server(service):
     @mcp.tool
     async def preview_pump_off_rehearsal(ctx: Context, speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
         """Preview the deposition approach and return with all pumps off; start only on explicit approval."""
-        return await start_with_speeds(Command(action="rehearsal", speeds=speeds), ctx)
+        return await start_with_settings(Command(action="rehearsal", speeds=speeds), ctx)
 
     @mcp.tool
     async def preview_four_pump_cycle(ctx: Context, language: Literal["en", "hy"] = "en",
-                                      speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
-        """Preview home, nozzle, four sequential 100% two-second pulses at X100 Y100 Z2, Raman at Z5 and return home."""
-        return await start_with_speeds(Command(action="four_pump_cycle", language=language, speeds=speeds), ctx)
+                                      speeds: CycleSpeeds | None = None,
+                                      droplet_settings: DropletSettings | None = None) -> dict | InputRequiredResult:
+        """Ask for this experiment's four one-droplet recipes. Preview home, nozzle, four
+        fixed 100% two-second pulses at X100 Y100 Z2, Raman at Z5 and return home."""
+        return await start_with_settings(Command(action="four_pump_cycle", language=language, speeds=speeds,
+                                                 droplet_settings=droplet_settings), ctx)
 
     @mcp.tool
     async def preview_cycle(steps: CycleSteps, ctx: Context, language: Literal["en", "hy"] = "en",
-                            speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
+                            speeds: CycleSpeeds | None = None,
+                            droplet_settings: DropletSettings | None = None) -> dict | InputRequiredResult:
         """Preview an ordered experiment without moving or dispensing. Translate the
-        operator's instructions into pump, move, capture or home steps in order.
-        Resolve named targets to confirmed bed XY in mm before calling. A pump step
-        positions that outlet and pulses it at its commissioned height. Ask the operator
-        for XY and Z speeds for every new run, including repeats. Omit speeds to ask here,
-        or pass the values the operator selected for this run. The final step returns home.
+        operator's instructions into droplet, pump, move, capture or home steps in order.
+        Use droplet for one drop from an outlet, and pump for an explicitly timed pulse.
+        Resolve named targets to confirmed bed XY in mm. For every new run, including repeats,
+        ask for XY and Z speeds and each participating pump's material, one-droplet power and
+        duration. Omit these fields to ask here, or pass the operator's answers for this run.
+        The final step returns home.
         Include captures when requested. Show the returned route, settings
         and blockers to the operator. Approval of the exact revision is separate."""
-        return await start_with_speeds(Command(action="custom_cycle", steps=steps, language=language, speeds=speeds), ctx)
+        return await start_with_settings(Command(action="custom_cycle", steps=steps, language=language, speeds=speeds,
+                                                 droplet_settings=droplet_settings), ctx)
 
     @mcp.tool
     async def preview_pump(channel: int, power_pct: int, seconds: float, ctx: Context,
                            target_xy: XY | None = None, speeds: CycleSpeeds | None = None,
-                           language: Literal["en", "hy"] = "en") -> dict | InputRequiredResult:
+                           language: Literal["en", "hy"] = "en",
+                           droplet_settings: DropletSettings | None = None) -> dict | InputRequiredResult:
         """Preview timed pump activation; approve the returned revision to execute.
         With bed target_xy in mm, position the outlet at its calibrated height, pulse
         forward and return home. Ask for XY/Z speeds for each positioned run.
         Without a target, pulse at the current position if manual pumping is enabled.
-        Negative power selects reverse for current-position pulses."""
+        Negative power selects reverse for current-position pulses. Ask for this pump's
+        material and one-droplet settings for every new run, independently of its timed pulse."""
         if target_xy is not None:
             step = {"action": "pump", "target_xy": target_xy, "channel": channel,
                     "power_pct": power_pct, "seconds": seconds}
-            return await start_with_speeds(Command(action="custom_cycle", steps=[step], speeds=speeds,
-                                                   language=language), ctx)
-        return service.act(Command(action="manual_pump", channel=channel, power_pct=power_pct,
-                                   seconds=seconds, language=language))
+            return await start_with_settings(Command(action="custom_cycle", steps=[step], speeds=speeds,
+                                                     language=language, droplet_settings=droplet_settings), ctx)
+        return await start_with_settings(Command(action="manual_pump", channel=channel, power_pct=power_pct,
+                                                 seconds=seconds, language=language, droplet_settings=droplet_settings), ctx)
 
     @mcp.tool
     async def inspect_slide(detection: Literal["detect_glass", "detect_drops"], ctx: Context,
                             run_id: str | None = None, capture_id: str | None = None,
                             speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
         """Inspect a saved pair or request a new registered capture with reviewed positioning."""
-        return await start_with_speeds(Command(action=detection, run_id=run_id, capture_id=capture_id, speeds=speeds), ctx)
+        return await start_with_settings(Command(action=detection, run_id=run_id, capture_id=capture_id, speeds=speeds), ctx)
 
     @mcp.tool
     def all_pumps_off() -> dict:

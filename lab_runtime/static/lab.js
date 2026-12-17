@@ -21,8 +21,14 @@ const copy = {
     "Ինչպե՞ս է փոխվում սլայդի վրա կաթիլի զբաղեցրած տեսանելի մակերեսը չորացման ընթացքում։",
   ],
   cyclePreview: ["Preview four-pump cycle", "Դիտել չորս պոմպերի ցիկլը"],
-  cycleSpeedHeading: ["Four-pump cycle speeds", "Չորս պոմպերի ցիկլի արագությունները"],
-  cycleSpeedPreview: ["Preview cycle", "Դիտել ցիկլը"],
+  cycleSpeedHeading: ["Run speeds", "Փորձի շարժման արագությունները"],
+  continueSetup: ["Continue", "Շարունակել"],
+  oneDropSettings: ["One-drop settings for this run", "Մեկ կաթիլի կարգավորումներն այս փորձի համար"],
+  material: ["Material", "Նյութ"],
+  oneDrop: ["One drop", "Մեկ կաթիլ"],
+  timedPulse: ["Timed pulse", "Տրված տևողությամբ իմպուլս"],
+  positiveDuration: ["Enter a duration greater than zero.", "Մուտքագրիր զրոյից մեծ տևողություն։"],
+  materialRequired: ["Enter the material in this pump.", "Մուտքագրիր այս պոմպի նյութը։"],
   positiveSpeed: ["Enter a speed greater than zero.", "Մուտքագրիր զրոյից մեծ արագություն։"],
   cancel: ["Cancel", "Չեղարկել"],
   cycleHome: ["Go home", "Գնալ տուն"],
@@ -289,6 +295,7 @@ const save = (key, value) => {
   } catch {}
 };
 let lang = read("lang") === "hy" ? "hy" : "en";
+let pendingSetup = null;
 const linkedRun = new URL(window.location.href).searchParams.get("run");
 let current = /^[a-f0-9]{32}$/.test(linkedRun || "") ? linkedRun : read("run") || "",
   selected = null,
@@ -419,7 +426,7 @@ async function api(path, payload, method = payload ? "POST" : "GET") {
   return data;
 }
 function useRun(id) {
-  show("cycle-speed-prompt", false);
+  clearRunSetup();
   current = id || "";
   save("run", current);
   const url = new URL(window.location.href);
@@ -441,6 +448,9 @@ function displayStrings() {
   document.querySelectorAll("[data-t]").forEach((n) => {
     n.textContent = t(n.dataset.t);
   });
+  for (const row of $("droplet-channels").children) {
+    row.querySelector("legend").textContent = t("cyclePump").replace("{n}", row.dataset.channel);
+  }
   $("history").setAttribute("aria-label", t("experiments"));
   $("capture-choice").setAttribute("aria-label", t("capture"));
   $("goal").placeholder = t("example");
@@ -569,9 +579,10 @@ function renderSidebar() {
   $("end-instruments").disabled = !connected || !openDesk() || Boolean(endingDesk) || writing;
   $("open-instruments").disabled = !connected || Boolean(endingDesk) || writing;
   $("open-instruments").textContent = t(connected && reserved ? "reopenDesk" : "instrumentControls");
-  for (const id of ["make-plan", "four-pump-cycle", "cycle-speed-preview", "capture-pair", "rehearsal", "home-preview", "detect-glass", "detect-drops", "fixture"]) {
+  for (const id of ["make-plan", "four-pump-cycle", "cycle-speed-preview", "droplet-preview", "capture-pair", "rehearsal", "home-preview", "detect-glass", "detect-drops", "fixture"]) {
     $(id).disabled = reserved || !connected || writing;
   }
+  $("cycle-speed-cancel").disabled = $("droplet-cancel").disabled = writing;
   const history = $("history");
   const focused = history.contains(document.activeElement) ? document.activeElement : null;
   const items = runList.map(historyRow);
@@ -657,7 +668,9 @@ function renderSidebar() {
 const isCycle = plan => ["four_pump_cycle", "custom_cycle"].includes(plan?.purpose);
 
 function cycleStepTitle(step, lastStep) {
-  if (step.action === "pump") return t("cyclePump").replace("{n}", step.channel);
+  if (step.action === "pump" || step.action === "droplet") {
+    return t("cyclePump").replace("{n}", step.channel) + " · " + t(step.action === "droplet" ? "oneDrop" : "timedPulse");
+  }
   if (step.action === "move") return t(step.tool === "raman" ? "cycleRaman" : "cycleNozzle");
   if (step.action === "home") return t(lastStep ? "cycleReturn" : "cycleHome");
   return t("registeredPair");
@@ -675,6 +688,16 @@ function renderPlan(run) {
   const content = fields(Object.fromEntries(important.filter((k) => k in plan).map((k) => [k, plan[k]])));
   const nodes = [content];
   if (isCycle(plan) && plan.speeds) nodes.push(fields(plan.speeds));
+  if (plan.droplet_settings && Object.keys(plan.droplet_settings).length) {
+    const recipes = el("dl", undefined, "key-values");
+    for (const [channel, recipe] of Object.entries(plan.droplet_settings)) {
+      const row = el("div", undefined, "kv");
+      row.append(el("dt", t("cyclePump").replace("{n}", channel)),
+        el("dd", recipe.material + " · " + recipe.power_pct + "% · " + recipe.seconds + " s"));
+      recipes.append(row);
+    }
+    nodes.push(el("h3", t("oneDropSettings")), recipes);
+  }
   if (manual) {
     if (["raman_absolute", "pump_absolute"].includes(plan.motion?.frame)) {
       const {x, y, z} = plan.motion.axes;
@@ -689,8 +712,8 @@ function renderPlan(run) {
     const dose = plan.dose,
       pulse = el("div", undefined, "dose");
     pulse.append(
-      el("strong", t("dose")),
-      el("span", t("channel") + " " + dose.channel + " · " + dose.power_pct + "% · " + dose.seconds + " s"),
+      el("strong", t(dose.requested_droplets === 1 ? "oneDrop" : "timedPulse")),
+      el("span", t("channel") + " " + dose.channel + " · " + dose.power_pct + "% · " + dose.seconds + " s" + (dose.material ? " · " + dose.material : "")),
     );
     nodes.push(pulse);
   }
@@ -730,7 +753,8 @@ function renderPlan(run) {
       } else line.append(spec(route));
     }
     box.append(line);
-    if (dose) box.append(el("p", t("cycleDose") + " " + dose.channel + " · " + dose.power_pct + "% · " + dose.seconds + " s", "dose"));
+    if (dose) box.append(el("p", t("cycleDose") + " " + dose.channel + " · " + dose.power_pct + "% · " + dose.seconds + " s"
+      + (dose.material ? " · " + dose.material : "") + " · " + t(dose.requested_droplets === 1 ? "oneDrop" : "timedPulse"), "dose"));
     if (route.capture_after_arrival) box.append(el("p", t("cycleCapture")));
     if (custom) sections[route.step_index].append(box);
     else nodes.push(box);
@@ -1167,9 +1191,10 @@ function lock(on) {
   renderSidebar();
   updateApprovalControls();
 }
-async function perform(action, extra = {}) {
+async function perform(action, extra = {}, continuingSetup = false) {
   const instant = action === "all_off";
   if (writing && !instant) return;
+  if (!instant && !continuingSetup) clearRunSetup();
   if (pumpDeskReserved() && ["create", "four_pump_cycle", "capture_pair", "rehearsal", "detect_glass", "detect_drops", "manual_pump", "spectral_fixture", "prepare_motion", "refresh_motion", "approve"].includes(action)) {
     setAlert(t("deskReservation"));
     return;
@@ -1190,9 +1215,11 @@ async function perform(action, extra = {}) {
       ...(["approve", "prepare_motion"].includes(action) ? { revision: rev } : {}),
       ...extra,
     });
-    if (data.speeds_required) {
+    if (data.speeds_required || data.droplet_settings_required) {
       notice("");
-      openCycleSpeedPrompt();
+      pendingSetup = {action, extra};
+      if (data.speeds_required) openCycleSpeedPrompt();
+      else openDropletPrompt(data.channels);
       return;
     }
     if (data.instrument_path) {
@@ -1213,6 +1240,7 @@ async function perform(action, extra = {}) {
       useRun(data.run.id);
       $("goal").value = "";
     }
+    if (continuingSetup) clearRunSetup();
     if (data.run) update(data.run);
     if (action === "refresh_motion") statusCheckedAt = 0;
     if (action === "chat") {
@@ -1313,17 +1341,34 @@ $("pump-form").addEventListener("submit", (event) => {
     seconds: Number($("pump-seconds").value)});
 });
 $("capture-pair").addEventListener("click", () => perform("capture_pair"));
+function clearRunSetup() {
+  pendingSetup = null;
+  show("cycle-speed-prompt", false);
+  show("droplet-prompt", false);
+  $("droplet-channels").replaceChildren();
+  $("cycle-speed-form").reset();
+}
 function openCycleSpeedPrompt() {
   $("cycle-speed-form").reset();
   for (const input of $("cycle-speed-form").querySelectorAll("input")) input.setCustomValidity("");
   show("cycle-speed-prompt", true);
+  show("droplet-prompt", false);
   $("cycle-xy-speed").focus();
 }
-$("four-pump-cycle").addEventListener("click", openCycleSpeedPrompt);
-$("cycle-speed-cancel").addEventListener("click", () => {
-  show("cycle-speed-prompt", false);
-  (current ? $("chat") : $("four-pump-cycle")).focus();
+$("four-pump-cycle").addEventListener("click", () => {
+  clearRunSetup();
+  pendingSetup = {action: "four_pump_cycle", extra: {}};
+  openCycleSpeedPrompt();
 });
+function cancelSetup() {
+  clearRunSetup();
+  (current ? $("chat") : $("four-pump-cycle")).focus();
+}
+$("cycle-speed-cancel").addEventListener("click", cancelSetup);
+$("droplet-cancel").addEventListener("click", cancelSetup);
+function submitSetup(values) {
+  if (pendingSetup) void perform(pendingSetup.action, {...pendingSetup.extra, ...values}, true);
+}
 $("cycle-speed-form").addEventListener("input", e => e.target.setCustomValidity(""));
 $("cycle-speed-form").addEventListener("submit", e => {
   e.preventDefault();
@@ -1334,10 +1379,44 @@ $("cycle-speed-form").addEventListener("submit", e => {
       return;
     }
   }
-  void perform("four_pump_cycle", {speeds: {
+  submitSetup({speeds: {
     xy_mm_s: $("cycle-xy-speed").valueAsNumber,
     z_mm_s: $("cycle-z-speed").valueAsNumber,
   }});
+});
+function openDropletPrompt(channels) {
+  const rows = channels.map(channel => {
+    const row = $("droplet-pump-fields").content.firstElementChild.cloneNode(true);
+    row.dataset.channel = channel;
+    return row;
+  });
+  $("droplet-channels").replaceChildren(...rows);
+  show("cycle-speed-prompt", false);
+  show("droplet-prompt", true);
+  displayStrings();
+  rows[0]?.querySelector("input").focus();
+}
+$("droplet-form").addEventListener("input", e => e.target.setCustomValidity(""));
+$("droplet-form").addEventListener("submit", e => {
+  e.preventDefault();
+  const recipes = {...pendingSetup?.extra.droplet_settings};
+  for (const row of $("droplet-channels").children) {
+    const material = row.elements.material;
+    if (!material.value.trim()) {
+      material.setCustomValidity(t("materialRequired"));
+      material.reportValidity();
+      return;
+    }
+    const duration = row.elements.seconds;
+    if (!(duration.valueAsNumber > 0)) {
+      duration.setCustomValidity(t("positiveDuration"));
+      duration.reportValidity();
+      return;
+    }
+    recipes[row.dataset.channel] = {material: material.value.trim(), power_pct: row.elements.power_pct.valueAsNumber,
+      seconds: duration.valueAsNumber};
+  }
+  submitSetup({droplet_settings: recipes});
 });
 $("rehearsal").addEventListener("click", () => perform("rehearsal"));
 $("fixture").addEventListener("click", () => perform("spectral_fixture"));

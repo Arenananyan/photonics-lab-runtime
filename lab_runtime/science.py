@@ -167,8 +167,9 @@ class Codex:
 The available protocol measures visible drop footprint over time: registered empty-slide reference,
 move the selected outlet, exactly one bounded timed pump application, return to the camera pose,
 then repeated stereo observations. Explain what will be measured and your initial decision strategy.
-Use pump_channel, power_pct and seconds from the installed dosing preset exactly. An unsupported
-instrument or requested dose outside that preset must be reported or clarified. Raman acquisition
+Use pump_channel, power_pct and seconds from the supplied preset for this experiment exactly.
+When droplet_settings is provided, it identifies the loaded material and the operator's one-droplet
+pulse for this run. Report or clarify an unsupported instrument or a conflicting dose. Raman acquisition
 is unavailable. Set explicit maximum observations and duration for the proposed study (at most 60 pairs and 3600 s; honor tighter operator constraints). Time since deposition is an interval between the last confirmed empty image and the first observed deposit. Only ask a single question if the choice changes the objective. For unused numeric
 fields echo the provided preset.""",
             ctx,
@@ -330,7 +331,7 @@ def science_graph(provider):
         ctx = state["context"]
         if any(decision[k] != v for k, v in ctx["preset"].items()):
             raise ValueError(
-                "The proposed dose differs from the installed single-dose preset."
+                "The proposed dose differs from the single-dose preset for this experiment."
             )
         needed = {"camera.capture", "printer.move", "pump.dispense"}
         absent = needed - set(ctx["capabilities"]["capabilities"])

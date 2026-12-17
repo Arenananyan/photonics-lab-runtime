@@ -1,0 +1,35 @@
+{
+  "terms": {
+    "one_droplet": {
+      "phrases": {
+        "en": ["one droplet", "one drop", "drop one droplet"],
+        "hy": ["մեկ կաթիլ", "մի կաթիլ"]
+      },
+      "meaning": {
+        "en": "Dispense enough liquid for exactly one drop to detach from the selected outlet and land at the requested target.",
+        "hy": "Ընտրված ելքից հեղուկն այնպես դոզավորել, որ ճիշտ մեկ կաթիլ անջատվի և ընկնի նշված կետում։"
+      },
+      "drop_count": 1,
+      "step_action": "droplet",
+      "per_experiment_setup": {
+        "applies_to": "Every new dispensing experiment, including repeats and explicitly timed pulses.",
+        "scope": "Ask separately for each participating pump channel before previewing the experiment.",
+        "source": "Use the operator's answers for this experiment only. Collect fresh answers on each repeat.",
+        "fields": {
+          "material": {
+            "en": "Which material is in this pump for this experiment?",
+            "hy": "Այս փորձի համար ի՞նչ նյութ կա այս պոմպում։"
+          },
+          "power_pct": {
+            "en": "What pump power (%) produces one droplet with this material?",
+            "hy": "Այս նյութից մեկ կաթիլ ստանալու համար պոմպի ի՞նչ հզորություն (%) օգտագործել։"
+          },
+          "seconds": {
+            "en": "At that power, how many seconds should this pump run for one droplet?",
+            "hy": "Այդ հզորությամբ քանի՞ վայրկյան պետք է աշխատի այս պոմպը՝ մեկ կաթիլ ստանալու համար։"
+          }
+        }
+      }
+    }
+  }
+}

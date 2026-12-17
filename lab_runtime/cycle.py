@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from .hardware.printer_policy import MAX_ABSOLUTE_XY_SPEED, MAX_Z_SPEED
 
@@ -21,12 +21,49 @@ Coordinate = Annotated[float, Field(allow_inf_nan=False)]
 XY = Annotated[list[Coordinate], Field(min_length=2, max_length=2)]
 XYZ = Annotated[list[Coordinate], Field(min_length=3, max_length=3)]
 
+class DropletRecipe(Step):
+    material: str = Field(title="Loaded material", description="Single-line name of the material in this pump for this experiment.",
+                          min_length=1, max_length=200, pattern=r"^[^\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]+$")
+    power_pct: int = Field(title="One-droplet pump power (%)", description="Forward power calibrated for one droplet, in whole percent.",
+                           ge=1, le=100)
+    seconds: float = Field(title="One-droplet pulse duration (seconds)", description="Pump-on time calibrated for one droplet, in seconds.",
+                           gt=0)
 
-class PumpStep(Step):
-    action: Literal["pump"]
+    @field_validator("material")
+    @classmethod
+    def material_name(cls, value):
+        if not value.strip():
+            raise ValueError("Enter the name of the loaded material.")
+        return value.strip()
+
+
+PumpKey = Literal["1", "2", "3", "4"]
+DropletSettings = dict[PumpKey, DropletRecipe]
+_recipes = TypeAdapter(DropletSettings)
+
+
+def normalized_droplet_settings(values):
+    return {channel: recipe.model_dump() for channel, recipe in _recipes.validate_python(values, strict=True).items()}
+
+
+def droplet_recipe(settings, channel):
+    if not settings or str(channel) not in settings:
+        raise ValueError(f"Specify the material, power and duration for one droplet from pump {channel} in this experiment.")
+    return settings[str(channel)]
+
+
+class OutletTarget(Step):
     channel: Annotated[int, Field(ge=1, le=4)]
     target_xy: XY = Field(description="Outlet target in bed millimetres [X, Y].")
     target_z_mm: float | None = Field(default=None, description="Optional confirmation of the calibrated absolute printer Z.")
+
+
+class DropletStep(OutletTarget):
+    action: Literal["droplet"]
+
+
+class PumpStep(OutletTarget):
+    action: Literal["pump"]
     power_pct: Annotated[int, Field(ge=1, le=100)]
     seconds: Annotated[float, Field(gt=0)]
 
@@ -45,7 +82,7 @@ class HomeStep(Step):
     action: Literal["home"]
 
 
-CycleStep = Annotated[PumpStep | MoveStep | CaptureStep | HomeStep, Field(discriminator="action")]
+CycleStep = Annotated[PumpStep | DropletStep | MoveStep | CaptureStep | HomeStep, Field(discriminator="action")]
 CycleSteps = Annotated[list[CycleStep], Field(min_length=1, max_length=100)]
 _steps = TypeAdapter(CycleSteps)
 

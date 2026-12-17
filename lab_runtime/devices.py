@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .cycle import CycleSpeeds, normalized_steps, site_heights
+from .cycle import CycleSpeeds, droplet_recipe, normalized_droplet_settings, normalized_steps, site_heights
 from .hardware import pump
 from .hardware.avantes import spectrometer_status
 from .hardware.creality_status import read_status as creality_status
@@ -154,6 +154,13 @@ def _empty_reference(pair):
         )
     if len(pair.get("slide_polygon_xy", [])) != 4:
         raise ValueError("Slide boundary missing; acquire a new registered pair.")
+
+
+def _check_pulse_limits(profile, channel, power, seconds):
+    limits = profile.get("pump_limits", {}).get(str(channel), {})
+    if (abs(power) > number(limits.get("max_power_pct", 100), "Power limit")
+            or ("max_seconds" in limits and seconds > number(limits["max_seconds"], "Duration limit"))):
+        raise ValueError(f"Pump {channel} settings exceed its commissioned limits.")
 
 
 def _in_slide(point, polygon):
@@ -355,6 +362,8 @@ class Devices:
         fields = ("mode", "purpose", "device_run_id", "nonce", "routes", "dose")
         if "speeds" in plan:
             fields += ("speeds",)
+        if "droplet_settings" in plan:
+            fields += ("droplet_settings",)
         if plan["purpose"] in {"four_pump_cycle", "custom_cycle"}:
             fields += ("calibration_revision", "blockers")
             if plan["purpose"] == "custom_cycle":
@@ -379,9 +388,16 @@ class Devices:
             self.key, _json({k: plan[k] for k in fields}), "sha256"
         ).hex()
 
-    def _signed(self, plan, speeds):
+    def _signed(self, plan, speeds, settings=None):
         if speeds is not None:
             plan["speeds"] = speeds
+        if settings is not None:
+            plan["droplet_settings"] = settings
+            doses = [plan["dose"], *(r.get("dose_after_arrival") for r in plan["routes"])]
+            for dose in filter(None, doses):
+                recipe = settings.get(str(dose["channel"]))
+                if recipe:
+                    dose["material"] = recipe["material"]
         plan["device_proof"] = self._signature(plan)
         return plan
 
@@ -394,7 +410,7 @@ class Devices:
             if plan["purpose"] == "four_pump_cycle":
                 _, _, _, revision, blockers = self._cycle_setup()
             else:
-                _, revision, blockers = self._custom_stops(plan["steps"])
+                _, revision, blockers = self._custom_stops(plan["steps"], plan.get("droplet_settings"))
             if plan["blockers"] or blockers or revision != plan["calibration_revision"]:
                 raise ValueError("Cycle configuration changed or is locked. Refresh the route before approval.")
             return
@@ -436,7 +452,7 @@ class Devices:
             if not same_position(_state_pose(self._state())["capture_pose"], route["end"]):
                 raise ValueError("Printer is not at the approved camera pose.")
             target_xy = next((s["target_xy"] for s in reversed(plan["steps"][:route["step_index"]])
-                              if s["action"] == "pump"), None)
+                              if s["action"] in ("pump", "droplet")), None)
         if args.get("source_pair"):
             return self.camera.capture(args)
         if self.mode == "simulation":
@@ -567,7 +583,7 @@ class Devices:
             "reference_images": pair["images"],
             "routes": [a, b],
         }
-        return self._signed(plan, speeds)
+        return self._signed(plan, speeds, args.get("droplet_settings"))
 
     def _manual_host(self):
         return os.getenv("SSH_HOST") if self.mode == "hardware" else None
@@ -622,7 +638,7 @@ class Devices:
         }
         if motion["frame"] in ("raman_absolute", "pump_absolute"):
             plan["calibration_revision"] = revision
-        return self._signed(plan, speeds)
+        return self._signed(plan, speeds, args.get("droplet_settings"))
 
     def _cycle_setup(self):
         profile = self._device_profile()
@@ -643,7 +659,7 @@ class Devices:
                                          self._manual_host(), os.getenv("LAB_PUMP_PORT")])).hexdigest()
         return offsets, raman, board["firmware"], revision, blockers
 
-    def _preview_cycle(self, run_id, speeds=None):
+    def _preview_cycle(self, run_id, speeds=None, settings=None):
         offsets, raman, firmware, revision, blockers = self._cycle_setup()
         try:
             state = self._state()
@@ -685,11 +701,11 @@ class Devices:
         plan = {"purpose": "four_pump_cycle", "mode": self.mode, "device_run_id": run_id,
                 "nonce": secrets.token_hex(12), "calibration_revision": revision,
                 "blockers": blockers, "routes": routes, "dose": None}
-        return self._signed(plan, speeds)
+        return self._signed(plan, speeds, settings)
 
-    def _custom_stops(self, steps):
+    def _custom_stops(self, steps, settings=None):
         """Resolve only the requested tools. Unknown hardware stays visible and unapprovable."""
-        pumps = [s for s in steps if s["action"] == "pump"]
+        pumps = [s for s in steps if s["action"] in ("pump", "droplet")]
         profile = self._device_profile() if pumps else {}
         heights_by_site = site_heights(profile)
         blockers = []
@@ -722,12 +738,11 @@ class Devices:
         for index, step in enumerate(steps):
             action = step["action"]
             stop = {"action": action, "step_index": index, "leg": f"step_{index + 1}_{action}"}
-            if action == "pump":
-                channel, power, seconds = step["channel"], step["power_pct"], step["seconds"]
-                limits = profile.get("pump_limits", {}).get(str(channel), {})
-                if (power > number(limits.get("max_power_pct", 100), "Power limit")
-                        or ("max_seconds" in limits and seconds > number(limits["max_seconds"], "Duration limit"))):
-                    raise ValueError(f"Pump {channel} settings exceed its commissioned limits.")
+            if action in ("pump", "droplet"):
+                channel = step["channel"]
+                pulse = droplet_recipe(settings, channel) if action == "droplet" else step
+                power, seconds = pulse["power_pct"], pulse["seconds"]
+                _check_pulse_limits(profile, channel, power, seconds)
                 ms = pump.pwm_parameters(channel, power, seconds)[2]
                 if ms / 1000 != seconds:
                     raise ValueError("Use a whole number of milliseconds for each pump pulse.")
@@ -755,6 +770,8 @@ class Devices:
                 stop["tool_target"] = [*xy, z]
                 stop["dose_after_arrival"] = {"channel": channel, "power_pct": power,
                                               "seconds": seconds, "firmware": firmware}
+                if action == "droplet":
+                    stop["dose_after_arrival"]["requested_droplets"] = 1
             elif action == "move":
                 xyz = step["target_xyz"]
                 stop["tool_target"] = xyz
@@ -769,11 +786,11 @@ class Devices:
                                          self._manual_host(), os.getenv("LAB_PUMP_PORT")])).hexdigest()
         return stops, revision, list(dict.fromkeys(blockers))
 
-    def _preview_custom_cycle(self, run_id, values, speeds=None):
+    def _preview_custom_cycle(self, run_id, values, speeds=None, settings=None):
         steps = normalized_steps(values)
         if speeds is not None and steps[-1]["action"] != "home":
             steps.append({"action": "home"})
-        stops, revision, blockers = self._custom_stops(steps)
+        stops, revision, blockers = self._custom_stops(steps, settings)
         try:
             state = self._state()
         except PrinterError:
@@ -803,17 +820,21 @@ class Devices:
         plan = {"purpose": "custom_cycle", "mode": self.mode, "device_run_id": run_id,
                 "nonce": secrets.token_hex(12), "calibration_revision": revision, "steps": steps,
                 "blockers": blockers, "routes": routes, "dose": None}
-        return self._signed(plan, speeds)
+        return self._signed(plan, speeds, settings)
 
     def _preview(self, args):
         if not isinstance(args.get("run_id"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", args["run_id"]):
             raise ValueError("Invalid run ID.")
         purpose = args.get("purpose", "footprint")
+        settings = args.get("droplet_settings")
+        if settings is not None:
+            settings = normalized_droplet_settings(settings)
+            args = {**args, "droplet_settings": settings}
         speeds = CycleSpeeds.model_validate(args["speeds"]).model_dump() if "speeds" in args else None
         if purpose == "custom_cycle":
-            return self._preview_custom_cycle(args["run_id"], args.get("steps"), speeds)
+            return self._preview_custom_cycle(args["run_id"], args.get("steps"), speeds, settings)
         if purpose == "four_pump_cycle":
-            return self._preview_cycle(args["run_id"], speeds)
+            return self._preview_cycle(args["run_id"], speeds, settings)
         if purpose == "inspection_position":
             if same_position(_state_pose(self._state())["capture_pose"], CAPTURE_POSE):
                 return {"at_capture_pose": True}
@@ -831,15 +852,16 @@ class Devices:
             raise ValueError("Select an available Nano channel.")
         dose = None
         if purpose in {"footprint", "manual_pump"}:
-            power = args.get("power_pct", 100)
+            recipe = droplet_recipe(settings, channel) if purpose == "footprint" and settings is not None else None
+            power = args.get("power_pct", recipe["power_pct"] if recipe else 100)
             _, power = pump.pwm_power(channel, power)
             if purpose == "footprint" and power < 0:
                 raise ValueError("Use a forward deposition pulse.")
-            seconds = number(args.get("seconds", 0.5), "Pulse duration")
+            seconds = number(args.get("seconds", recipe["seconds"] if recipe else 0.5), "Pulse duration")
             ms = (pump.pwm_parameters(channel, power, seconds)[2]
                   if purpose == "manual_pump" and "timed_pwm" in board["modes"]
                   else pump.pulse_duration_ms(seconds))
-            if abs(ms / 1000 - seconds) > 1e-9:
+            if abs(ms / 1000 - seconds) > 1e-9 or (recipe and ms / 1000 != seconds):
                 raise ValueError("Use a whole number of milliseconds.")
             if power != 100 and "timed_pwm" not in board["modes"]:
                 raise ValueError(
@@ -851,11 +873,16 @@ class Devices:
                 "seconds": seconds,
                 "firmware": board["firmware"],
             }
+            if recipe:
+                if (power, seconds) != (recipe["power_pct"], recipe["seconds"]):
+                    raise ValueError("Footprint dose must match this experiment's one-droplet settings.")
+                _check_pulse_limits(self._device_profile(), channel, power, seconds)
+                dose["requested_droplets"] = 1
         if purpose == "manual_pump":
             plan = {"purpose": purpose, "mode": self.mode, "device_run_id": run_id,
                     "nonce": secrets.token_hex(12), "routes": [], "dose": dose,
                     "pump_port": os.getenv("LAB_PUMP_PORT"), "pump_enabled": self.manual_pump_enabled()}
-            return self._signed(plan, speeds)
+            return self._signed(plan, speeds, settings)
         offset, z, revision = self._configuration(channel)
         state = self._state()
         pose = _state_pose(state)["capture_pose"]
@@ -902,7 +929,7 @@ class Devices:
             "routes": [a, b],
             "dose": dose,
         }
-        return self._signed(plan, speeds)
+        return self._signed(plan, speeds, settings)
 
     def _authorized(self, generation):
         with self.nano.lock:

@@ -11,6 +11,11 @@ from lab_runtime.runner import Runner
 from lab_runtime.science import ReplayScientist
 
 
+def droplet_settings(*channels):
+    return {str(n): {"material": f"Test ink {n}", "power_pct": 20 + n, "seconds": n / 4}
+            for n in channels}
+
+
 class Clock:
     def __init__(self):
         self.now = 1700000000.0
@@ -67,6 +72,7 @@ class RuntimeTests(unittest.TestCase):
 
     def prepare_cycle(self):
         self.rid = Service(self.r).act(Command(action="four_pump_cycle", language="hy",
+                                               droplet_settings=droplet_settings(1, 2, 3, 4),
                                                speeds={"xy_mm_s": 10, "z_mm_s": 5}))["run"]["id"]
         self.r.tick()
         state = self.state()
@@ -139,7 +145,8 @@ class RuntimeTests(unittest.TestCase):
 
         async def preview():
             async with Client(experiment_server(Service(self.r))) as client:
-                result = await client.call_tool("preview_cycle", {"steps": steps, "speeds": {"xy_mm_s": 12, "z_mm_s": 5}})
+                result = await client.call_tool("preview_cycle", {"steps": steps, "speeds": {"xy_mm_s": 12, "z_mm_s": 5},
+                                                                   "droplet_settings": droplet_settings(1, 4)})
                 return result.data["run"]
 
         run = asyncio.run(preview())
@@ -209,6 +216,68 @@ class RuntimeTests(unittest.TestCase):
         asyncio.run(exercise())
         self.assertEqual(len(questions), 3)
 
+    def test_mcp_collects_one_recipe_per_used_pump_again_for_each_experiment(self):
+        from fastmcp.client.elicitation import ElicitResult as ClientReply
+        steps = [{"action": "droplet", "channel": n, "target_xy": [0, 0]} for n in (4, 1, 4)]
+        speeds = {"xy_mm_s": 12, "z_mm_s": 5}
+        attempt = 0
+        questions = []
+
+        async def ask(message, response_type, params, context):
+            self.assertTrue(all(r["status"] == "stopped" for r in self.r.store.runs()))
+            if "XY" in message:
+                return speeds
+            channel = next(n for n in (1, 4) if f"Pump {n} " in message)
+            questions.append(channel)
+            if channel == 4 and attempt == 0:
+                return ClientReply(action="decline")
+            return {"material": f"Ink {attempt}/{channel}", "power_pct": 30 * attempt + channel, "seconds": 0.5 * channel}
+
+        async def exercise():
+            nonlocal attempt
+            server = experiment_server(Service(self.r))
+            async with Client(server) as client:
+                fallback = (await client.call_tool("preview_cycle", {"steps": steps})).data
+                self.assertEqual(fallback["channels"], [1, 4])
+                self.assertTrue(fallback["speeds_required"])
+                self.assertTrue(fallback["droplet_settings_required"])
+            async with Client(server, elicitation_handler=ask) as client:
+                first = await client.call_tool("preview_cycle", {"steps": steps})
+                self.assertTrue(first.data["cancelled"])
+                self.assertFalse(self.r.store.runs())
+                for attempt in (1, 2):
+                    questions.clear()
+                    result = await client.call_tool("preview_cycle", {"steps": steps})
+                    self.assertCountEqual(questions, [1, 4])
+                    run = result.data["run"]
+                    self.assertEqual(run["status"], "awaiting_approval", run["question"])
+                    self.assertIsNone(run["approved_revision"])
+                    review = cycle_review_text(run["plan"], "en")
+                    for route, channel in zip(run["plan"]["routes"], (4, 1, 4)):
+                        dose = route["dose_after_arrival"]
+                        self.assertEqual((dose["requested_droplets"], dose["material"], dose["power_pct"], dose["seconds"]),
+                                         (1, f"Ink {attempt}/{channel}", 30 * attempt + channel, 0.5 * channel))
+                        self.assertIn(f"Pump {channel} · one droplet", review)
+                        self.assertIn(dose["material"], review)
+                    self.r.control("stop", run["id"])
+        asyncio.run(exercise())
+
+    def test_participating_channels_across_preview_entry_points(self):
+        service = Service(self.r)
+        for command, expected in [
+            (Command(action="four_pump_cycle", droplet_settings=droplet_settings(2)), [1, 3, 4]),
+            (Command(action="chat", message="pump 3 50% 1s"), [3]),
+            (Command(action="manual_pump", channel=4, power_pct=100, seconds=2), [4]),
+        ]:
+            pending = service.act(command)
+            self.assertEqual(pending["channels"], expected)
+            self.assertTrue(pending["droplet_settings_required"])
+        with self.assertRaisesRegex(ValueError, "only for pumps used"):
+            service.act(Command(action="custom_cycle", steps=[{"action": "home"}], droplet_settings=droplet_settings(4)))
+        message = service.act(Command(action="create", goal="Acquire a Raman spectrum"))
+        self.assertEqual(message["unavailable"], "spectrum_acquisition")
+        self.assertFalse(self.r.store.runs())
+
     def test_desktop_instrument_tools(self):
         async def exercise():
             async with Client(experiment_server(Service(self.r))) as client:
@@ -223,6 +292,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIsNone(head["plan"]["dose"])
                 self.r.control("stop", head["id"])
                 parameters = {"channel": 4, "power_pct": 100, "seconds": 10, "target_xy": [0, 0], "speeds": speeds}
+                parameters["droplet_settings"] = droplet_settings(4)
                 pulse = (await client.call_tool("preview_pump", parameters)).data["run"]
                 self.assertEqual(pulse["status"], "awaiting_approval")
                 self.assertEqual([step["action"] for step in pulse["plan"]["steps"]], ["pump", "home"])
@@ -237,8 +307,10 @@ class RuntimeTests(unittest.TestCase):
     def test_standalone_pump_chat_matches_form_and_requires_approval(self):
         service = Service(self.r)
         requests = [
-            Command(action="create", goal="Միացրու պոմպ 4-ը 1 վայրկյանով՝ 50% հզորությամբ"),
-            Command(action="manual_pump", channel=4, power_pct=-50, seconds=4.25),
+            Command(action="create", goal="Միացրու պոմպ 4-ը 1 վայրկյանով՝ 50% հզորությամբ",
+                    droplet_settings=droplet_settings(4)),
+            Command(action="manual_pump", channel=4, power_pct=-50, seconds=4.25,
+                    droplet_settings=droplet_settings(4)),
         ]
         for command, power, duration in zip(requests, [50, -50], [1, 4.25]):
             self.rid = service.act(command)["run"]["id"]
@@ -261,7 +333,8 @@ class RuntimeTests(unittest.TestCase):
     def test_pump_shorthand_and_old_unanswered_request(self):
         text = "Run pomp3 100 for 5 seconds"
         service = Service(self.r)
-        for cmd in (Command(action="create", goal=text), Command(action="chat", message=text)):
+        for cmd in (Command(action="create", goal=text, droplet_settings=droplet_settings(3)),
+                    Command(action="chat", message=text, droplet_settings=droplet_settings(3))):
             self.rid = service.act(cmd)["run"]["id"]
             self.r.tick()
             state = self.state()

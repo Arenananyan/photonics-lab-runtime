@@ -98,14 +98,32 @@
           </details>
         </section>
         <section class="panel" id="cycle-speed-prompt" aria-labelledby="cycle-speed-heading" hidden>
-          <h2 id="cycle-speed-heading" data-t="cycleSpeedHeading">Four-pump cycle speeds</h2>
+          <h2 id="cycle-speed-heading" data-t="cycleSpeedHeading">Run speeds</h2>
           <form id="cycle-speed-form" class="equipment-actions" autocomplete="off">
             <label><span data-t="xy_mm_s">XY travel speed (mm/s)</span><input type="number" id="cycle-xy-speed" min="0" step="any" required /></label>
             <label><span data-t="z_mm_s">Z lift/lower speed (mm/s)</span><input type="number" id="cycle-z-speed" min="0" step="any" required /></label>
-            <button type="submit" id="cycle-speed-preview" data-t="cycleSpeedPreview">Preview cycle</button>
+            <button type="submit" id="cycle-speed-preview" data-t="continueSetup">Continue</button>
             <button type="button" id="cycle-speed-cancel" data-t="cancel">Cancel</button>
           </form>
         </section>
+        <section class="panel" id="droplet-prompt" aria-labelledby="droplet-heading" hidden>
+          <h2 id="droplet-heading" data-t="oneDropSettings">One-drop settings for this run</h2>
+          <form id="droplet-form" autocomplete="off">
+            <div id="droplet-channels"></div>
+            <button type="submit" id="droplet-preview" data-t="makePlan">Prepare plan</button>
+            <button type="button" id="droplet-cancel" data-t="cancel">Cancel</button>
+          </form>
+        </section>
+        <template id="droplet-pump-fields">
+          <fieldset>
+            <legend></legend>
+            <div class="equipment-actions">
+              <label><span data-t="material">Material</span><input name="material" maxlength="200" required /></label>
+              <label><span data-t="pumpPower">Power (%)</span><input name="power_pct" type="number" min="1" max="100" step="1" required /></label>
+              <label><span data-t="pumpSeconds">Duration (s)</span><input name="seconds" type="number" min="0" step="any" required /></label>
+            </div>
+          </fieldset>
+        </template>
         <div id="run" hidden>
           <div id="state-line"></div>
           <section id="question-block" class="panel callout" hidden>

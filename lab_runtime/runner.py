@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from .cycle import CycleSpeeds, normalized_steps
+from .cycle import CycleSpeeds, droplet_recipe, normalized_droplet_settings, normalized_steps
+from .hardware.pump import pulse_duration_ms
 from .manual_motion import parse_manual_motion, parse_pump_target, parse_raman_target
 from .locking import open_lock
 from .manual_pump import pump_command
@@ -33,6 +34,13 @@ CAPS = [
 
 def can_delete_chat(run):
     return run["status"] in TERMINAL and not run.get("ticket") and not run.get("uncertain")
+
+
+def commissioned_channel(mode):
+    configured = os.getenv("LAB_PUMP_CHANNEL", "1" if mode == "simulation" else "")
+    if configured not in {"1", "2", "3", "4"}:
+        raise ValueError("Set LAB_PUMP_CHANNEL to the commissioned footprint pump (1–4).")
+    return int(configured)
 
 
 def preset(mode):
@@ -241,7 +249,7 @@ class Runner:
         for f in self.file_locks:
             f.close()
 
-    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None):
+    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None):
         goal = str(goal or "").strip()
         if (
             not goal
@@ -291,6 +299,19 @@ class Runner:
             run["pump_request"] = pump_request
         if protocol == "custom_cycle":
             run["cycle_steps"] = normalized_steps(steps)
+        if droplet_settings is not None:
+            recipes = normalized_droplet_settings(droplet_settings)
+            if protocol == "footprint":
+                channel = commissioned_channel(self.mode)
+                recipe = droplet_recipe(recipes, channel)
+                if pulse_duration_ms(recipe["seconds"]) / 1000 != recipe["seconds"]:
+                    raise ValueError("Use a whole number of milliseconds for the footprint droplet.")
+                run["footprint_pulse"] = {"pump_channel": channel, "power_pct": recipe["power_pct"], "seconds": recipe["seconds"]}
+            run["droplet_settings"] = recipes
+        if protocol == "custom_cycle":
+            for step in run["cycle_steps"]:
+                if step["action"] == "droplet":
+                    droplet_recipe(run.get("droplet_settings"), step["channel"])
         if source_pair:
             run["source_pair"] = source_pair
         with self.store.tx():
@@ -610,27 +631,27 @@ class Runner:
     def perform(self, r, stage):
         rid, plan = r["id"], r["plan"]
         inspection = r.get("protocol") in ("detect_glass", "detect_drops")
-        motion_options = {"speeds": r["speeds"]} if "speeds" in r else {}
+        preview_options = {key: r[key] for key in ("speeds", "droplet_settings") if key in r}
         if stage == "plan" and r["protocol"] == "capture_camera_pair":
             pair = self.devices.call("capture_raw_pair", {"run_id": rid})
             return {"status": "completed", "next_due": None,
                     "observations": [{**pair, "kind": "observation"}],
                     "report": {"mode": self.mode, "observations": 1, "summary": "Captured a camera pair."}}, pair
         if stage == "plan" and r["protocol"] in CYCLE_PROTOCOLS:
-            request = {"purpose": r["protocol"], "run_id": rid, **motion_options}
+            request = {"purpose": r["protocol"], "run_id": rid, **preview_options}
             if r["protocol"] == "custom_cycle":
                 request["steps"] = r["cycle_steps"]
             plan = self.devices.call("preview", request)
             return {"plan": plan, "stage": "cycle_move", "cycle_index": 0,
                     "status": "awaiting_approval", "revision": r["revision"] + 1}, plan
         if stage == "plan" and r["protocol"] == "manual_pump":
-            plan = self.devices.call("preview", {"purpose": "manual_pump", "run_id": rid, **r["pump_request"]})
+            plan = self.devices.call("preview", {"purpose": "manual_pump", "run_id": rid, **r["pump_request"], **preview_options})
             return {"plan": plan, "stage": "dispense", "status": "awaiting_approval",
                     "revision": r["revision"] + 1}, plan
         if stage == "plan" and inspection and r.get("source_pair"):
             stage = "inspect_pair"
         if stage == "plan" and inspection:
-            preview = self.devices.call("preview", {"purpose": "inspection_position", "run_id": rid, **motion_options})
+            preview = self.devices.call("preview", {"purpose": "inspection_position", "run_id": rid, **preview_options})
             if not preview.get("at_capture_pose"):
                 return {"plan": preview, "stage": "manual_move", "status": "awaiting_approval",
                         "revision": r["revision"] + 1}, preview
@@ -642,7 +663,7 @@ class Runner:
             request = r["motion_request"]
             if "question" in request:
                 return {"status": "question", "question": request["question"]}, request
-            plan = self.devices.call("preview", {"run_id": rid, "purpose": "manual_move", "motion": request, **motion_options})
+            plan = self.devices.call("preview", {"run_id": rid, "purpose": "manual_move", "motion": request, **preview_options})
             if plan["purpose"] != "manual_move" or plan["dose"] is not None or [route["leg"] for route in plan["routes"]] != ["manual_move"]:
                 raise ValueError("Expected one head movement with no dispensing.")
             plan["objective"] = r["goal"]
@@ -688,7 +709,7 @@ class Runner:
                     "run_id": rid,
                     "pump_channel": int(os.getenv("LAB_PUMP_CHANNEL", "1")),
                     "purpose": "pump_off_rehearsal",
-                    **motion_options,
+                    **preview_options,
                     "now": self.clock(),
                 },
             )
@@ -708,7 +729,8 @@ class Runner:
         if stage == "plan":
             capabilities = self.devices.call("status", {})
             # Let the Scientist explain a missing instrument before checking dosing prerequisites.
-            draft_preset = (
+            run_pulse = r.get("footprint_pulse")
+            draft_preset = run_pulse or (
                 preset(self.mode)
                 if self.mode == "simulation"
                 or all(
@@ -722,6 +744,8 @@ class Runner:
                 else preset("simulation")
             )
             ctx = {**compact(r), "capabilities": capabilities, "preset": draft_preset}
+            if "droplet_settings" in r:
+                ctx["droplet_settings"] = r["droplet_settings"]
             idea = self.graph.invoke({"stage": "plan", "context": ctx})["decision"]
             if idea["action"] == "unavailable":
                 return {
@@ -734,9 +758,9 @@ class Runner:
                     "status": "question",
                     "question": idea["question"] or idea["reason"],
                 }, idea
-            dose = preset(self.mode)
+            dose = run_pulse or preset(self.mode)
             actual = self.devices.call(
-                "preview", {"run_id": rid, "now": self.clock(), **dose, **motion_options}
+                "preview", {"run_id": rid, "now": self.clock(), **dose, **preview_options}
             )
             plan = {
                 **actual,
@@ -768,7 +792,7 @@ class Runner:
                 "run_id": rid,
                 "purpose": "inspect_center",
                 "target_xy": r["observed_xy"],
-                **motion_options,
+                **preview_options,
             }
             updated = self.devices.call("preview", args)
             updated = {

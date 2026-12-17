@@ -13,6 +13,13 @@ try {
 } catch {}
 const root = path.resolve(__dirname, "..");
 
+async function fillDropSettings(page, channel, recipe) {
+  const form = page.locator('#droplet-channels fieldset[data-channel="' + channel + '"]');
+  for (const [field, value] of Object.entries(recipe)) {
+    await form.locator('[name="' + field + '"]').fill(String(value));
+  }
+}
+
 test("Custom cycle review groups travel and doses by step and approves one refreshed revision", {skip: !chromium}, async t => {
   const browser = await chromium.launch(process.env.LAB_CHROMIUM ? {executablePath: process.env.LAB_CHROMIUM} : {});
   t.after(() => browser.close());
@@ -21,16 +28,18 @@ test("Custom cycle review groups travel and doses by step and approves one refre
   const run = {id: "a".repeat(32), mode: "hardware", revision: 1, goal: "Two pumps and a photograph",
     status: "awaiting_approval", protocol: "custom_cycle"};
   const first = {channel: 1, power_pct: 50, seconds: 5};
-  const last = {channel: 4, power_pct: 100, seconds: 10};
+  const recipes = {"1": {material: "Water", power_pct: 15, seconds: 0.4},
+    "4": {material: "Glycerin", power_pct: 100, seconds: 10}};
+  const last = {channel: 4, ...recipes["4"], requested_droplets: 1};
   run.plan = {
-    purpose: "custom_cycle", blockers: ["cycleWorkingZ"], speeds: {xy_mm_s: 18, z_mm_s: 3},
+    purpose: "custom_cycle", blockers: ["cycleWorkingZ"], speeds: {xy_mm_s: 18, z_mm_s: 3}, droplet_settings: recipes,
     steps: [{action: "pump", target_xy: [100, 100], ...first}, {action: "capture"},
-      {action: "pump", target_xy: [100, 100], ...last}, {action: "home"}],
+      {action: "droplet", channel: 4, target_xy: [100, 100]}, {action: "home"}],
     routes: [
       {step_index: 0, action: "pump", tool_target: [100,100,null], printer_xy: [102,96], end: null, dose_after_arrival: first},
       {step_index: 1, action: "capture", end: [100,222.94,200], capture_after_arrival: true},
       {step_index: 2, action: "lift", start: [100,222.94,200], end: [100,222.94,200], waypoints: []},
-      {step_index: 2, action: "pump", tool_target: [100,100,2], end: [57,123,2], dose_after_arrival: last},
+      {step_index: 2, action: "droplet", tool_target: [100,100,2], end: [57,123,2], dose_after_arrival: last},
       {step_index: 3, action: "home", start: [57,123,2], end: [100,222,200],
         waypoints: [[57,123,200],[100,222,200]], speeds_mm_s: [3,18]},
     ],
@@ -44,10 +53,12 @@ test("Custom cycle review groups travel and doses by step and approves one refre
     if (pathname === "/api/action") {
       const cmd = route.request().postDataJSON();
       commands.push(cmd);
-      if (cmd.action === "create") return route.fulfill({json: {speeds_required: true}});
-      if (cmd.action === "four_pump_cycle") {
+      if (cmd.action === "create" || cmd.action === "four_pump_cycle") {
+        if (!cmd.droplet_settings) return route.fulfill({json: {
+          speeds_required: !cmd.speeds, droplet_settings_required: true, channels: [1, 2, 3, 4],
+        }});
         run.status = "awaiting_approval";
-        run.plan = {purpose: "four_pump_cycle", speeds: cmd.speeds, blockers: [], routes: []};
+        run.plan = {purpose: "four_pump_cycle", speeds: cmd.speeds, droplet_settings: cmd.droplet_settings, blockers: [], routes: []};
       } else if (cmd.action === "refresh_motion") {
         run.revision++;
         run.plan.blockers = [];
@@ -67,7 +78,8 @@ test("Custom cycle review groups travel and doses by step and approves one refre
   await approve.waitFor();
   assert.ok(await approve.isDisabled());
   const sections = page.locator("#plan section");
-  assert.deepEqual(await sections.locator("h3").allTextContents(), ["1. Pump 1", "2. Capture registered pair", "3. Pump 4", "4. Return home"]);
+  assert.deepEqual(await sections.locator("h3").allTextContents(), ["1. Pump 1 · Timed pulse", "2. Capture registered pair", "3. Pump 4 · One drop", "4. Return home"]);
+  assert.match(await page.locator("#plan").innerText(), /Water · 15% · 0.4 s/);
   assert.match(await page.locator("#plan").innerText(), /XY travel speed \(mm\/s\)\s+18/);
   assert.match(await page.locator("#plan").innerText(), /Z lift\/lower speed \(mm\/s\)\s+3/);
   assert.match(await sections.last().innerText(), /Z 200 mm · 3 mm\/s[\s\S]*X 100\s+Y 222\s+Z 200 mm · 18 mm\/s/);
@@ -75,7 +87,7 @@ test("Custom cycle review groups travel and doses by step and approves one refre
   assert.match(await sections.nth(0).innerText(), /X 102\s+Y 96/);
   assert.match(await sections.nth(0).innerText(), /Pump 1 · 50% · 5 s/);
   assert.match(await sections.nth(1).innerText(), /Capture a stereo pair after arrival/);
-  assert.match(await sections.nth(2).innerText(), /Pump 4 · 100% · 10 s/);
+  assert.match(await sections.nth(2).innerText(), /Pump 4 · 100% · 10 s · Glycerin · One drop/);
   await page.locator("#language").click();
   assert.match(await page.locator("#plan").innerText(), /XY շարժման արագություն \(մմ\/վ\)\s+18/);
   assert.match(await sections.last().innerText(), /4\. Վերադառնալ տուն/);
@@ -90,7 +102,7 @@ test("Custom cycle review groups travel and doses by step and approves one refre
   const xySpeed = page.getByLabel("XY travel speed (mm/s)");
   const zSpeed = page.getByLabel("Z lift/lower speed (mm/s)");
   await xySpeed.fill("12");
-  await page.getByRole("button", {name: "Preview cycle", exact: true}).click();
+  await page.locator("#cycle-speed-preview").click();
   assert.equal(commands.length, 2);
   assert.equal(await zSpeed.evaluate(el => el.validity.valueMissing), true);
   await page.getByRole("button", {name: "Cancel", exact: true}).click();
@@ -100,11 +112,25 @@ test("Custom cycle review groups travel and doses by step and approves one refre
   assert.equal(await xySpeed.inputValue(), "");
   await xySpeed.fill("24");
   await zSpeed.fill("4");
-  await page.getByRole("button", {name: "Preview cycle", exact: true}).click();
+  await page.locator("#cycle-speed-preview").click();
+  const four = {...recipes, "2": {material: "Water", power_pct: 25, seconds: 1},
+    "3": {material: "Saline", power_pct: 35, seconds: 2}};
+  for (const [channel, recipe] of Object.entries(four)) await fillDropSettings(page, channel, recipe);
+  await page.locator("#language").click();
+  await page.getByRole("group", {name: "Պոմպ 1", exact: true}).waitFor();
+  await page.locator("#language").click();
+  await page.locator("#droplet-preview").click();
   await approve.waitFor();
-  assert.deepEqual(commands.at(-1), {action: "four_pump_cycle", language: "en", speeds: {xy_mm_s: 24, z_mm_s: 4}});
+  assert.deepEqual(commands.at(-1), {action: "create", goal: "four-pump cycle", language: "en", speeds: {xy_mm_s: 24, z_mm_s: 4}, droplet_settings: four});
   assert.equal(await page.locator("#cycle-speed-prompt").isVisible(), false);
   assert.match(await page.locator("#plan").innerText(), /Z lift\/lower speed \(mm\/s\)\s+4/);
+  await page.locator("#new").click();
+  await page.locator("#four-pump-cycle").click();
+  await xySpeed.fill("20");
+  await zSpeed.fill("2");
+  await page.locator("#cycle-speed-preview").click();
+  await page.locator("#droplet-prompt").waitFor();
+  for (const input of await page.locator("#droplet-channels input").all()) assert.equal(await input.inputValue(), "");
 });
 
 test("Windows printer sign-in uses a separate operator action", {skip: !chromium}, async (t) => {
@@ -288,6 +314,8 @@ test(
     await page.locator("#pump-channel").selectOption("3");
     await page.locator("#pump-direction").selectOption("-1");
     await page.locator("#pump-preview").click();
+    await fillDropSettings(page, 3, {material: "Water", power_pct: 25, seconds: 0.5});
+    await page.locator("#droplet-preview").click();
     await page.locator("#approve").waitFor();
     assert.match(await page.locator("#plan").innerText(), /Channel 3.*-50%/);
     await page.locator("#approve").click();
@@ -303,6 +331,8 @@ test(
     await page.locator("#new").click();
     await page.locator("#example").click();
     await page.locator("#create-form button[type=submit]").click();
+    await fillDropSettings(page, 1, {material: "Water", power_pct: 25, seconds: 0.5});
+    await page.locator("#droplet-preview").click();
     await page.locator("#approve").waitFor();
     assert.match(await page.locator("#plan").innerText(), /Channel 1/);
     assert.match(await page.locator("#plan").innerText(), /Approach/);

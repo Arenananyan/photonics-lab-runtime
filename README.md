@@ -75,6 +75,18 @@ the settings or hardware that need attention. Approve an executable revision thr
 operator form or the [local dashboard](http://127.0.0.1:8876/). Keep the
 lab service running while the experiment executes.
 
+Before every new dispensing experiment, including a repeat, the desktop
+plugin asks about each participating pump separately. Give its material,
+power percentage for one droplet, and pulse duration in seconds for one
+droplet. The [English and Armenian glossary](plugins/photonics-lab/skills/plan-experiment/references/lab-terms.json)
+defines these questions. The answers belong to the current experiment.
+
+For “one droplet from pump 1 at X0 Y0,” the corresponding step is
+`{"action":"droplet","channel":1,"target_xy":[0,0]}`. The preview resolves
+its pulse from pump 1's answers for this run. For a specifically timed pulse,
+the preview keeps the requested power and duration and lists its settings
+alongside the per-pump material and one-droplet calibration.
+
 For an individual instrument task, ask for the tool coordinates at a bed
 point (`calculate_tool_coordinates`), a head movement preview
 (`preview_head_move`), or a timed pulse (`preview_pump`). A pulse with
