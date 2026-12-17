@@ -25,6 +25,8 @@ The default Scientist uses the locally signed-in Codex CLI. To run reproducible 
 .venv/bin/python -m lab_runtime --scientist replay --port 8875 --data /tmp/photonics-replay
 ```
 
+Open the [replay dashboard](http://127.0.0.1:8875/) to view this simulation.
+
 To keep the simulation running across login sessions, stop any manually launched service on port 8874, then run `.venv/bin/python scripts/install_simulation_service.py`. The launch agent runs under the signed-in user. It can continue when the browser closes. The Mac must be awake to acquire a scheduled measurement. After a downtime, the journal retains actual acquisition times. To unload the service, run `launchctl bootout gui/$(id -u)/ai.photonics.lab-runtime-simulation`.
 
 ## Operate individual instruments
