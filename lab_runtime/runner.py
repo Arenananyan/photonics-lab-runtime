@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import fcntl
 import math
 import os
 import threading
@@ -11,7 +10,9 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from .cycle import CycleSpeeds, normalized_steps
 from .manual_motion import parse_manual_motion, parse_pump_target, parse_raman_target
+from .locking import open_lock
 from .manual_pump import pump_command
 from .science import compact, science_graph
 from .store import Store
@@ -19,6 +20,7 @@ from .tracking import assess_observation
 
 TERMINAL = {"completed", "stopped"}
 PHYSICAL = {"cycle_move", "approach", "dispense", "return", "retarget", "inspection_return", "manual_move"}
+CYCLE_PROTOCOLS = {"four_pump_cycle", "custom_cycle"}
 SCENARIOS = {"drying", "fast", "stable", "glare", "offset"}
 CAPS = [
     "paired camera capture",
@@ -53,7 +55,7 @@ def preset(mode):
 def report(run, reason):
     if run.get("protocol") == "manual_move":
         return {"summary": reason, "mode": run["mode"], "dispenses": 0}
-    if run.get("protocol") in ("manual_pump", "detect_drops", "detect_glass", "workbench", "four_pump_cycle"):
+    if run.get("protocol") in CYCLE_PROTOCOLS or run.get("protocol") in ("manual_pump", "detect_drops", "detect_glass", "workbench", "capture_camera_pair"):
         return {"summary": reason, "mode": run["mode"]}
     samples = [x for x in run["observations"] if x["kind"] == "observation"]
     usable = [
@@ -90,11 +92,9 @@ class Runner:
         self.file_locks = []
         lockfiles = [self.root / "worker.lock"]
         for name in lockfiles:
-            handle = name.open("a")
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                handle = open_lock(name)
             except BlockingIOError:
-                handle.close()
                 for prior in self.file_locks:
                     prior.close()
                 raise ValueError(
@@ -241,7 +241,7 @@ class Runner:
         for f in self.file_locks:
             f.close()
 
-    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None):
+    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None):
         goal = str(goal or "").strip()
         if (
             not goal
@@ -254,7 +254,8 @@ class Runner:
             )
         if self.mode == "hardware" and scenario != "drying":
             raise ValueError("Replay scenarios require simulation mode.")
-        motion = parse_manual_motion(goal, language) if protocol == "footprint" else None
+        if protocol == "footprint":
+            motion = parse_manual_motion(goal, language)
         if motion is not None:
             protocol = "manual_move"
         run = dict(
@@ -282,10 +283,14 @@ class Runner:
         )
         if motion is not None:
             run["motion_request"] = motion
+        if speeds is not None:
+            run["speeds"] = CycleSpeeds.model_validate(speeds).model_dump()
         if protocol == "workbench":
             run.update(stage="workbench", status="desk_open", next_due=None)
         if protocol == "manual_pump":
             run["pump_request"] = pump_request
+        if protocol == "custom_cycle":
+            run["cycle_steps"] = normalized_steps(steps)
         if source_pair:
             run["source_pair"] = source_pair
         with self.store.tx():
@@ -354,10 +359,10 @@ class Runner:
                     raise ValueError("Open the current mesh-blocked motion preview.")
                 r.update(status="planning", stage="prepare_motion", next_due=self.clock())
             elif action in ("refresh_motion", "edit_motion"):
-                if (r.get("protocol") not in ("manual_move", "detect_glass", "detect_drops", "four_pump_cycle") or r.get("ticket") or r.get("uncertain")
+                if (r.get("protocol") not in (*CYCLE_PROTOCOLS, "manual_move", "detect_glass", "detect_drops") or r.get("ticket") or r.get("uncertain")
                     or r.get("approved_revision") is not None
                     or status not in ("awaiting_approval", "question", "blocked")):
-                    raise ValueError("Only an unapproved manual move can be revised.")
+                    raise ValueError("Only an unapproved motion or cycle preview can be revised.")
                 if action == "edit_motion":
                     if r.get("protocol") != "manual_move":
                         raise ValueError("This route is for a registered camera capture.")
@@ -516,8 +521,10 @@ class Runner:
                 self.store.event(moving, self.clock(), "all_off_reply", reply)
         return reply
 
-    def tick(self):
-        if not self.step_lock.acquire(False):
+    def tick(self, *, initial_run=None):
+        # A synchronous caller may wait for the first result. It must
+        # never dispatch a later stage or another experiment on that caller's behalf.
+        if not self.step_lock.acquire(blocking=initial_run is not None):
             return False
         try:
             with self.store.tx():
@@ -533,9 +540,14 @@ class Runner:
                 )
                 if not r or self.shutdown.is_set():
                     return False
+                if initial_run is not None and (
+                    (r["id"], r["stage"], r["status"]) != (initial_run, "plan", "planning")
+                    or r["protocol"] not in ("custom_cycle", "manual_move", "capture_camera_pair")
+                ):
+                    return False
                 stage = r["stage"]
                 ticket = {"id": uuid4().hex, "stage": stage}
-                if stage in PHYSICAL:
+                if stage in PHYSICAL or stage == "cycle_capture":
                     try:
                         ticket["generation"] = self.devices.call("permit", {})[
                             "generation"
@@ -598,8 +610,17 @@ class Runner:
     def perform(self, r, stage):
         rid, plan = r["id"], r["plan"]
         inspection = r.get("protocol") in ("detect_glass", "detect_drops")
-        if stage == "plan" and r["protocol"] == "four_pump_cycle":
-            plan = self.devices.call("preview", {"purpose": "four_pump_cycle", "run_id": rid})
+        motion_options = {"speeds": r["speeds"]} if "speeds" in r else {}
+        if stage == "plan" and r["protocol"] == "capture_camera_pair":
+            pair = self.devices.call("capture_raw_pair", {"run_id": rid})
+            return {"status": "completed", "next_due": None,
+                    "observations": [{**pair, "kind": "observation"}],
+                    "report": {"mode": self.mode, "observations": 1, "summary": "Captured a camera pair."}}, pair
+        if stage == "plan" and r["protocol"] in CYCLE_PROTOCOLS:
+            request = {"purpose": r["protocol"], "run_id": rid, **motion_options}
+            if r["protocol"] == "custom_cycle":
+                request["steps"] = r["cycle_steps"]
+            plan = self.devices.call("preview", request)
             return {"plan": plan, "stage": "cycle_move", "cycle_index": 0,
                     "status": "awaiting_approval", "revision": r["revision"] + 1}, plan
         if stage == "plan" and r["protocol"] == "manual_pump":
@@ -609,7 +630,7 @@ class Runner:
         if stage == "plan" and inspection and r.get("source_pair"):
             stage = "inspect_pair"
         if stage == "plan" and inspection:
-            preview = self.devices.call("preview", {"purpose": "inspection_position", "run_id": rid})
+            preview = self.devices.call("preview", {"purpose": "inspection_position", "run_id": rid, **motion_options})
             if not preview.get("at_capture_pose"):
                 return {"plan": preview, "stage": "manual_move", "status": "awaiting_approval",
                         "revision": r["revision"] + 1}, preview
@@ -621,7 +642,7 @@ class Runner:
             request = r["motion_request"]
             if "question" in request:
                 return {"status": "question", "question": request["question"]}, request
-            plan = self.devices.call("preview", {"run_id": rid, "purpose": "manual_move", "motion": request})
+            plan = self.devices.call("preview", {"run_id": rid, "purpose": "manual_move", "motion": request, **motion_options})
             if plan["purpose"] != "manual_move" or plan["dose"] is not None or [route["leg"] for route in plan["routes"]] != ["manual_move"]:
                 raise ValueError("Expected one head movement with no dispensing.")
             plan["objective"] = r["goal"]
@@ -667,6 +688,7 @@ class Runner:
                     "run_id": rid,
                     "pump_channel": int(os.getenv("LAB_PUMP_CHANNEL", "1")),
                     "purpose": "pump_off_rehearsal",
+                    **motion_options,
                     "now": self.clock(),
                 },
             )
@@ -714,7 +736,7 @@ class Runner:
                 }, idea
             dose = preset(self.mode)
             actual = self.devices.call(
-                "preview", {"run_id": rid, "now": self.clock(), **dose}
+                "preview", {"run_id": rid, "now": self.clock(), **dose, **motion_options}
             )
             plan = {
                 **actual,
@@ -746,6 +768,7 @@ class Runner:
                 "run_id": rid,
                 "purpose": "inspect_center",
                 "target_xy": r["observed_xy"],
+                **motion_options,
             }
             updated = self.devices.call("preview", args)
             updated = {
@@ -765,28 +788,41 @@ class Runner:
             }, updated
         if r["approved_revision"] != r["revision"]:
             raise ValueError("The current revision requires operator approval.")
-        if r["protocol"] == "four_pump_cycle":
+        if r["protocol"] in CYCLE_PROTOCOLS:
             index = r["cycle_index"]
             route = plan["routes"][index]
             params = {"run_id": rid, "plan": plan, "leg": route["leg"],
                       "generation": r["ticket"]["generation"]}
+            patch = {}
             if stage == "cycle_move":
                 reply = self.devices.call("move", params)
                 if route.get("dose_after_arrival"):
                     return {"stage": "dispense", "next_due": self.clock()}, reply
+                if route.get("capture_after_arrival"):
+                    return {"stage": "cycle_capture", "next_due": self.clock()}, reply
             elif stage == "dispense" and route.get("dose_after_arrival"):
                 reply = self.devices.call("dispense", params)
                 if not reply.get("acknowledged"):
                     raise ValueError("Timed pulse completion was not confirmed.")
+            elif stage == "cycle_capture" and route.get("capture_after_arrival"):
+                reply = self.devices.call("capture", {**params, "kind": "observation",
+                                          "index": index, "now": self.clock()})
+                patch["observations"] = [*r["observations"], {**reply, "kind": "observation", "leg": route["leg"]}]
             else:
                 raise ValueError("Invalid cycle step.")
             if index + 1 == len(plan["routes"]):
-                summary = ("Չորս իմպուլսներն ավարտվել են։ Տպիչը վերադարձել է տուն։"
-                           if r["language"] == "hy" else "Four timed pulses completed. Printer returned home.")
-                return {"status": "completed", "next_due": None,
-                        "report": {"summary": summary, "mode": self.mode, "dispenses": 4,
-                                   "position": reply["position"]}}, reply
-            return {"stage": "cycle_move", "cycle_index": index + 1, "next_due": self.clock()}, reply
+                if r["protocol"] == "four_pump_cycle":
+                    summary = ("Չորս իմպուլսներն ավարտվել են։ Տպիչը վերադարձել է տուն։"
+                               if r["language"] == "hy" else "Four timed pulses completed. Printer returned home.")
+                else:
+                    summary = ("Հաստատված քայլերն ավարտվել են։" if r["language"] == "hy"
+                               else "Completed the approved cycle.")
+                return {**patch, "status": "completed", "next_due": None,
+                        "report": {"summary": summary, "mode": self.mode,
+                                   "dispenses": sum(bool(s.get("dose_after_arrival")) for s in plan["routes"]),
+                                   "observations": len(patch.get("observations", r["observations"])),
+                                   "position": route["end"]}}, reply
+            return {**patch, "stage": "cycle_move", "cycle_index": index + 1, "next_due": self.clock()}, reply
         if stage == "manual_move":
             reply = self.devices.call("move", {
                 "run_id": rid, "plan": plan, "leg": stage, "generation": r["ticket"]["generation"]

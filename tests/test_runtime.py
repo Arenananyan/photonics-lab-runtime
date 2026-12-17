@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fastmcp import Client
 
-from lab_runtime.api import Command, Service, experiment_server, summaries
+from lab_runtime.api import Command, Service, cycle_review_text, experiment_server, summaries
 from lab_runtime.device_mcp import DeviceClient
 from lab_runtime.runner import Runner
 from lab_runtime.science import ReplayScientist
@@ -66,7 +66,8 @@ class RuntimeTests(unittest.TestCase):
         self.fail("Experiment did not reach expected step")
 
     def prepare_cycle(self):
-        self.rid = Service(self.r).act(Command(action="four_pump_cycle", language="hy"))["run"]["id"]
+        self.rid = Service(self.r).act(Command(action="four_pump_cycle", language="hy",
+                                               speeds={"xy_mm_s": 10, "z_mm_s": 5}))["run"]["id"]
         self.r.tick()
         state = self.state()
         self.assertEqual(state["status"], "awaiting_approval", state.get("question"))
@@ -128,6 +129,110 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(self.r.tick())
         with self.assertRaises(ValueError):
             self.r.control("resume", self.rid)
+
+    def test_custom_cycle_from_mcp_one_approval_survives_restart(self):
+        steps = [
+            {"action": "pump", "channel": 1, "target_xy": [0, 0], "power_pct": 50, "seconds": 5},
+            {"action": "pump", "channel": 4, "target_xy": [0, 0], "power_pct": 100, "seconds": 10},
+            {"action": "capture"},
+        ]
+
+        async def preview():
+            async with Client(experiment_server(Service(self.r))) as client:
+                result = await client.call_tool("preview_cycle", {"steps": steps, "speeds": {"xy_mm_s": 12, "z_mm_s": 5}})
+                return result.data["run"]
+
+        run = asyncio.run(preview())
+        self.rid = run["id"]
+        self.assertEqual(run["status"], "awaiting_approval", run["question"])
+        self.assertEqual(run["plan"]["steps"], [*steps, {"action": "home"}])
+        self.assertEqual(run["plan"]["speeds"], {"xy_mm_s": 12, "z_mm_s": 5})
+        self.assertFalse(run["plan"]["blockers"])
+        review = cycle_review_text(run["plan"], "en")
+        self.assertIn("1. Pump 1", review)
+        self.assertIn("X0 Y0 mm", review)
+        self.assertIn("After arrival · 50% · 5 s", review)
+        self.assertIn("After arrival · 100% · 10 s", review)
+        self.assertIn("3. Capture a stereo pair", review)
+        self.assertIn("4. Move to home position", review)
+        self.assertFalse(self.r.tick())
+        self.assertFalse((self.root / "runs" / self.rid).exists())
+        self.r.control("refresh_motion", self.rid)
+        self.r.tick()
+        with self.assertRaisesRegex(ValueError, "exact revision"):
+            self.r.control("approve", self.rid, revision=1)
+        self.r.control("approve", self.rid, revision=2)
+        self.advance(lambda row: row["cycle_index"] == 1)
+        self.r.close()
+        self.open()
+        run = self.advance(lambda row: row["status"] == "completed")
+        self.assertEqual(run["report"]["dispenses"], 2)
+        self.assertEqual(run["report"]["position"], [100, 222, 200])
+        self.assertEqual(len(run["observations"]), 1)
+        self.assertTrue(run["observations"][0]["capture_id"])
+        pulses = [e["detail"]["result"]["dose"] for e in run["events"]
+                  if e["kind"] == "step_result" and e["detail"]["stage"] == "dispense"]
+        self.assertEqual([(d["channel"], d["power_pct"], d["seconds"]) for d in pulses],
+                         [(1, 50, 5), (4, 100, 10)])
+        self.assertEqual(sum(e["kind"] == "approve" for e in run["events"]), 1)
+
+    def test_custom_cycle_input_errors_do_not_reserve_lab(self):
+        from pydantic import ValidationError
+        for steps in ([], [{"action": "home", "seconds": 3}], [{"action": "pump", "target_xy": "A"}]):
+            with self.subTest(steps=steps), self.assertRaises(ValidationError):
+                Command(action="custom_cycle", steps=steps)
+        self.assertFalse(self.r.store.runs())
+
+    def test_new_mcp_cycles_each_ask_for_speeds_before_reservation(self):
+        from fastmcp.client.elicitation import ElicitResult as ClientReply
+        questions = []
+
+        async def ask(message, response_type, params, context):
+            self.assertFalse(any(run["status"] not in ("stopped", "completed") for run in self.r.store.runs()))
+            questions.append(message)
+            if len(questions) == 1:
+                return ClientReply(action="decline")
+            return {"xy_mm_s": 13, "z_mm_s": 4}
+
+        async def exercise():
+            async with Client(experiment_server(Service(self.r)), elicitation_handler=ask) as client:
+                args = {"steps": [{"action": "home"}]}
+                first = await client.call_tool("preview_cycle", args)
+                self.assertTrue(first.data["cancelled"])
+                self.assertFalse(self.r.store.runs())
+                for _ in range(2):
+                    result = await client.call_tool("preview_cycle", args)
+                    run = result.data["run"]
+                    self.assertEqual(run["plan"]["steps"], args["steps"])
+                    self.assertEqual(run["plan"]["speeds"], {"xy_mm_s": 13, "z_mm_s": 4})
+                    self.r.control("stop", run["id"])
+        asyncio.run(exercise())
+        self.assertEqual(len(questions), 3)
+
+    def test_desktop_instrument_tools(self):
+        async def exercise():
+            async with Client(experiment_server(Service(self.r))) as client:
+                target = {"tool": "pump_4", "x": 0, "y": 0, "z": 5}
+                speeds = {"xy_mm_s": 12, "z_mm_s": 5}
+                coordinates = (await client.call_tool("calculate_tool_coordinates", target)).data
+                self.assertEqual(coordinates["printer_xy_mm"], [43, 30])
+                self.assertFalse(self.r.store.runs())
+                head = (await client.call_tool("preview_head_move", {**target, "speeds": speeds})).data["run"]
+                self.assertEqual(head["status"], "awaiting_approval")
+                self.assertEqual(head["plan"]["routes"][0]["end"], [43, 30, 5])
+                self.assertIsNone(head["plan"]["dose"])
+                self.r.control("stop", head["id"])
+                parameters = {"channel": 4, "power_pct": 100, "seconds": 10, "target_xy": [0, 0], "speeds": speeds}
+                pulse = (await client.call_tool("preview_pump", parameters)).data["run"]
+                self.assertEqual(pulse["status"], "awaiting_approval")
+                self.assertEqual([step["action"] for step in pulse["plan"]["steps"]], ["pump", "home"])
+                self.r.control("stop", pulse["id"])
+                capture = await client.call_tool("capture_camera_pair", {})
+                self.assertEqual(sum(block.type == "image" for block in capture.content), 2)
+                camera_run = capture.structured_content["run"]
+                self.assertEqual(camera_run["status"], "completed")
+                self.assertFalse(camera_run["observations"][0]["registered"])
+        asyncio.run(exercise())
 
     def test_standalone_pump_chat_matches_form_and_requires_approval(self):
         service = Service(self.r)

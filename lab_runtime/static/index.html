@@ -51,6 +51,7 @@
         <section class="panel" id="lab-tools">
           <div class="equipment-actions">
             <button type="button" id="open-instruments" data-t="instrumentControls">All instrument controls</button>
+            <button type="button" id="printer-login" data-t="printerLogin" hidden>Sign in for motion</button>
             <button type="button" id="end-instruments" aria-describedby="desk-reservation" hidden></button>
             <label id="desk-scene-label" hidden><span data-t="cameraReplay">Simulated camera scene</span><select id="desk-scene">
               <option value="slide" data-t="slideReplay">Slide with three drops</option>
@@ -78,7 +79,7 @@
             <div class="form-line">
               <div class="examples">
                 <button type="button" id="example" class="text-button" data-t="useExample">Drying-drop example</button>
-                <button type="button" id="four-pump-cycle" class="text-button" data-t="cyclePreview">Preview four-pump cycle</button>
+                <button type="button" id="four-pump-cycle" class="text-button" data-t="cyclePreview" aria-controls="cycle-speed-prompt">Preview four-pump cycle</button>
                 <button type="button" id="move-example" class="text-button" data-t="useMoveExample">Head movement example</button>
               </div>
               <button type="submit" class="primary" id="make-plan" data-t="makePlan">Prepare plan</button>
@@ -95,6 +96,15 @@
             <summary data-t="offlineTools">Offline tools</summary>
             <button type="button" id="fixture" data-t="syntheticButton">Generate synthetic Raman spectrum</button>
           </details>
+        </section>
+        <section class="panel" id="cycle-speed-prompt" aria-labelledby="cycle-speed-heading" hidden>
+          <h2 id="cycle-speed-heading" data-t="cycleSpeedHeading">Four-pump cycle speeds</h2>
+          <form id="cycle-speed-form" class="equipment-actions" autocomplete="off">
+            <label><span data-t="xy_mm_s">XY travel speed (mm/s)</span><input type="number" id="cycle-xy-speed" min="0" step="any" required /></label>
+            <label><span data-t="z_mm_s">Z lift/lower speed (mm/s)</span><input type="number" id="cycle-z-speed" min="0" step="any" required /></label>
+            <button type="submit" id="cycle-speed-preview" data-t="cycleSpeedPreview">Preview cycle</button>
+            <button type="button" id="cycle-speed-cancel" data-t="cancel">Cancel</button>
+          </form>
         </section>
         <div id="run" hidden>
           <div id="state-line"></div>

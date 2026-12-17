@@ -954,9 +954,9 @@ th {
 }
 
 #lab-tools .equipment-actions:first-child { margin-top: 0; }
-#pump-form { align-items: end; margin-top: 1rem; }
-#pump-form label { display: grid; gap: 0.3rem; min-width: 5rem; }
-#pump-form input, #pump-form select { max-width: 11rem; }
+#pump-form, #cycle-speed-form { align-items: end; margin-top: 1rem; }
+#pump-form label, #cycle-speed-form label { display: grid; gap: 0.3rem; min-width: 5rem; }
+#pump-form input, #pump-form select, #cycle-speed-form input { max-width: 11rem; }
 
 .frame .spot { pointer-events: all; cursor: pointer; }
 .frame .spot.selected-spot { stroke: #fff; fill: #1e9c7070; stroke-width: 3; }

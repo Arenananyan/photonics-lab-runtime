@@ -1,5 +1,4 @@
 """Runs beside Klipper via SSH; no firmware installation. Python 3.8 compatible."""
-import fcntl
 import hashlib
 import json
 import math
@@ -466,6 +465,7 @@ def handle(request, path=SOCKET_PATH, lock_path=LOCK_PATH):
             # do not participate in this lock and must remain idle.
             lock = open(lock_path, 'a')
             try:
+                import fcntl  # This branch executes on the Linux printer.
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SafetyError('Another simplified runner is already active')

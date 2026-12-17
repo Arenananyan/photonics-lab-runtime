@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -14,6 +19,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastmcp import Context, FastMCP
+from fastmcp.tools import ToolResult
+from fastmcp.utilities.types import Image
 from mcp_types import (
     ElicitRequest,
     ElicitRequestFormParams,
@@ -22,9 +29,10 @@ from mcp_types import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from .manual_motion import parse_manual_motion
+from .cycle import CycleSpeeds, CycleSteps, XY
+from .manual_motion import ToolName, ToolTarget, parse_manual_motion
 from .manual_pump import incomplete_pump_command, pump_command
-from .runner import TERMINAL, can_delete_chat
+from .runner import CYCLE_PROTOCOLS, TERMINAL, can_delete_chat
 from .science import compact
 
 STATIC = Path(__file__).with_name("static")
@@ -48,6 +56,9 @@ class Command(BaseModel):
         "capture_pair",
         "rehearsal",
         "four_pump_cycle",
+        "custom_cycle",
+        "head_move",
+        "capture_camera_pair",
         "refresh_motion",
         "prepare_motion",
         "manual_pump",
@@ -65,6 +76,9 @@ class Command(BaseModel):
     power_pct: int | None = Field(None, strict=True, ge=-100, le=100)
     seconds: float | None = Field(None, strict=True, gt=0, allow_inf_nan=False)
     capture_id: str | None = Field(None, pattern="^[a-f0-9]{32}$")
+    steps: CycleSteps | None = None
+    speeds: CycleSpeeds | None = None
+    target: ToolTarget | None = None
 
 
 DESK_COMMAND = re.compile(
@@ -92,7 +106,7 @@ class Service:
         rid = self.runner.workbench.launch(language)
         return {"run_id": rid, "instrument_path": f"/instruments/{rid}/#" + urlencode({"command": command})}
 
-    def act(self, cmd):
+    def act(self, cmd, *, require_speeds=False):
         r = self.runner
         action = cmd.action
         if action in ("chat", "create"):
@@ -106,7 +120,7 @@ class Service:
                     with r.store.lock:
                         active = next((run for run in r.store.runs() if run["status"] not in TERMINAL), None)
                         dose = ((active or {}).get("plan") or {}).get("dose") or {}
-                        if active and active.get("protocol") == "four_pump_cycle" and active.get("stage") == "dispense":
+                        if active and active.get("protocol") in CYCLE_PROTOCOLS and active.get("stage") == "dispense":
                             route = active["plan"]["routes"][active["cycle_index"]]
                             dose = route.get("dose_after_arrival") or {}
                         if active and dose.get("channel") == channel:
@@ -116,7 +130,7 @@ class Service:
                         reply = r.devices.call("stop_channel", {"channel": channel})
                         return {"device": reply, "message": f"Pump {channel} stopped."}
             if text in {"four pump cycle", "four-pump cycle", "չորս պոմպերի ցիկլ", "չորս պոմպի ցիկլ"}:
-                return self.act(Command(action="four_pump_cycle", language=cmd.language))
+                return self.act(Command(action="four_pump_cycle", language=cmd.language, speeds=cmd.speeds))
             if DESK_COMMAND.fullmatch(text):
                 return self.instrument_request(cmd.language, text)
             if text in {"pump status", "pump firmware", "printer status", "position", "դիրք", "տպիչի դիրքը"}:
@@ -139,6 +153,14 @@ class Service:
                 return self.act(Command(action="manual_pump", language=cmd.language, **params))
             elif incomplete_pump_command(text):
                 raise ValueError("Ընտրիր ալիքը, հզորությունն ու տևողությունը / Choose channel, power and duration. E.g. pump 2 50% 1s")
+        speed_question = (
+            "Ի՞նչ արագություններ օգտագործել այս փորձի համար՝ XY շարժման և Z բարձրացման կամ իջեցման համար (մմ/վ)։"
+            if cmd.language == "hy" else
+            "What XY travel speed and Z lift/lower speed should this run use, in mm/s?"
+        )
+        if cmd.speeds is None and (action in CYCLE_PROTOCOLS or action == "head_move" or
+                                   (require_speeds and action in ("create", "rehearsal"))):
+            return {"speeds_required": True, "message": speed_question}
         if action == "manual_pump":
             if None in (cmd.channel, cmd.power_pct, cmd.seconds) or not cmd.power_pct:
                 raise ValueError("Select a pump, nonzero power and duration.")
@@ -156,7 +178,10 @@ class Service:
                 if pair:
                     source = [Path(pair["images"][0]).parts[1], pair["capture_id"]]
             names = {"detect_glass": ("Detect glass", "Գտնել ապակին"), "detect_drops": ("Detect drops", "Գտնել կաթիլները")}
-            return {"run": r.create(names[action][cmd.language == "hy"], cmd.language, protocol=action, source_pair=source)}
+            if not source and require_speeds and cmd.speeds is None:
+                return {"speeds_required": True, "message": speed_question}
+            return {"run": r.create(names[action][cmd.language == "hy"], cmd.language, protocol=action,
+                                    source_pair=source, speeds=cmd.speeds)}
         if action == "chat":
             if not cmd.message.strip():
                 raise ValueError("Enter a message.")
@@ -169,7 +194,7 @@ class Service:
                     op = "answer" if snap["status"] == "question" else "edit_motion"
                     run = r.control(op, snap["id"], answer=cmd.message)
                 else:
-                    run = r.create(cmd.message, cmd.language)
+                    run = r.create(cmd.message, cmd.language, speeds=cmd.speeds)
                 message = motion.get("question") or (
                     "Պատրաստում եմ գլխիկի շարժման ուղին։"
                     if cmd.language == "hy" else "Preparing the head movement preview."
@@ -222,6 +247,7 @@ class Service:
                         goal=intent["text"],
                         answer=cmd.message,
                         language=cmd.language,
+                        speeds=cmd.speeds,
                     )
                 )
             rid = (result.get("run") or {}).get("id") or cmd.run_id
@@ -242,17 +268,33 @@ class Service:
         if action == "all_off":
             return {"device": r.all_off(), "message": "All-off command processed."}
         if action == "create":
-            return {"run": r.create(cmd.goal, cmd.language, cmd.scenario)}
+            return {"run": r.create(cmd.goal, cmd.language, cmd.scenario, speeds=cmd.speeds)}
         if action == "four_pump_cycle":
             goal = "Չորս պոմպերի ցիկլ" if cmd.language == "hy" else "Four-pump cycle"
-            return {"run": r.create(goal, cmd.language, protocol=action)}
+            return {"run": r.create(goal, cmd.language, protocol=action, speeds=cmd.speeds)}
+        if action == "head_move":
+            if cmd.target is None:
+                raise ValueError("Specify a tool and its target.")
+            motion = cmd.target.motion()
+            goal = f"{cmd.target.tool} · X{cmd.target.x:g} Y{cmd.target.y:g} Z{cmd.target.z:g} mm"
+            run = r.create(goal, cmd.language, protocol="manual_move", motion=motion, speeds=cmd.speeds)
+        elif action == "capture_camera_pair":
+            run = r.create("Capture a camera pair", cmd.language, protocol=action)
+        elif action == "custom_cycle":
+            if not cmd.steps:
+                raise ValueError("Provide the ordered cycle steps to preview.")
+            goal = "Փորձի քայլեր" if cmd.language == "hy" else "Custom experiment cycle"
+            run = r.create(goal, cmd.language, protocol=action, steps=cmd.steps, speeds=cmd.speeds)
+        if action in ("head_move", "capture_camera_pair", "custom_cycle"):
+            r.tick(initial_run=run["id"])
+            return {"run": r.store.snapshot(run["id"]), "review_path": f"/?run={run['id']}"}
         if action in ("rehearsal", "capture_pair"):
             goal = (
                 "Check the pump-off deposition route."
                 if action == "rehearsal"
                 else "Capture a registered stereo pair."
             )
-            return {"run": r.create(goal, cmd.language, protocol=action)}
+            return {"run": r.create(goal, cmd.language, protocol=action, speeds=cmd.speeds)}
         if action == "spectral_fixture":
             from .fixture import spectral_fixture
 
@@ -266,13 +308,110 @@ class Service:
         }
 
 
+def cycle_review_text(plan, language):
+    """Format only signed plan data for the operator's approval form."""
+    hy = language == "hy"
+    lines = []
+    for route in plan["routes"]:
+        action = route["action"]
+        number = route["step_index"] + 1
+        if action == "lift":
+            title = "Բարձրացում" if hy else "Clearance lift"
+        elif action == "pump":
+            dose = route["dose_after_arrival"]
+            title = f"{'Պոմպ' if hy else 'Pump'} {dose['channel']}"
+        elif action == "capture":
+            title = "Ստերեո նկարահանում" if hy else "Capture a stereo pair after arrival"
+        elif action == "move":
+            title = plan["steps"][number - 1]["tool"]
+        else:
+            title = "Վերադարձ տուն" if hy else "Move to home position"
+        lines.append(f"{number}. {title}")
+        if target := route.get("tool_target"):
+            lines.append(f"  {'Նպատակակետ' if hy else 'Tool target'} X{target[0]:g} Y{target[1]:g} mm")
+        poses = [" / ".join(f"{axis:g}" for axis in route["start"])]
+        for point, speed in zip(route["waypoints"], route["speeds_mm_s"], strict=True):
+            poses.append(" / ".join(f"{axis:g}" for axis in point) + f" ({speed:g} mm/s)")
+        lines.append(f"  {'Տպիչ' if hy else 'Printer'} XYZ (mm) " + " → ".join(poses))
+        if action == "pump":
+            lines.append(f"  {'Ժամանումից հետո' if hy else 'After arrival'} · {dose['power_pct']}% · {dose['seconds']:g} s")
+    return "\n".join(lines)
+
+
 def experiment_server(service):
     mcp = FastMCP("PhotonicsAI Experiments")
+
+    async def start_with_speeds(cmd, ctx):
+        # Ask before reserving the lab. Clients without form support can ask in
+        # chat and resubmit the same preview with the operator's two values.
+        result = await asyncio.to_thread(service.act, cmd, require_speeds=True)
+        if not result.get("speeds_required"):
+            return result
+        question = result["message"]
+        if ctx._is_modern_protocol():
+            key = "speeds_" + hashlib.sha256(cmd.model_dump_json().encode()).hexdigest()[:24]
+            response = (ctx.input_responses or {}).get(key)
+            if response is None:
+                return InputRequiredResult(input_requests={
+                    key: ElicitRequest(params=ElicitRequestFormParams(
+                        message=question, requested_schema=CycleSpeeds.model_json_schema()
+                    ))
+                })
+            if not isinstance(response, ElicitResult) or response.action != "accept":
+                return {"cancelled": True}
+            speeds = CycleSpeeds.model_validate(response.content)
+        else:
+            try:
+                response = await ctx.elicit(question, response_type=CycleSpeeds)
+            except Exception:
+                return result
+            if response.action != "accept":
+                return {"cancelled": True}
+            speeds = CycleSpeeds.model_validate(response.data)
+        return await asyncio.to_thread(service.act, cmd.model_copy(update={"speeds": speeds}), require_speeds=True)
 
     @mcp.tool
     def lab_status() -> dict:
         """Read registered device capabilities, execution mode and scientist provider."""
         return service.status()
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
+    def calculate_tool_coordinates(tool: ToolName, x: float, y: float, z: float | None = None) -> dict:
+        """Convert the tool's bed XY to printer XY using the current calibration, without
+        moving or reserving the lab. Z, if supplied, is absolute printer Z in mm.
+        Preview the move separately to check reachability and the route."""
+        target = ToolTarget(tool=tool, x=x, y=y, z=z)
+        return service.runner.devices.call("resolve_tool_coordinates", target.model_dump(exclude_none=True))
+
+    @mcp.tool
+    async def preview_head_move(tool: ToolName, x: float, y: float, z: float, ctx: Context,
+                                speeds: CycleSpeeds | None = None,
+                                language: Literal["en", "hy"] = "en") -> dict | InputRequiredResult:
+        """Preview positioning one selected outlet, nozzle or Raman spot over bed XY
+        at absolute printer Z, all in mm. Ask for this move's XY/Z speeds. The head
+        stays at the target after approval and movement. Pumps stay off."""
+        target = ToolTarget(tool=tool, x=x, y=y, z=z)
+        return await start_with_speeds(Command(action="head_move", target=target, speeds=speeds, language=language), ctx)
+
+    @mcp.tool
+    def capture_camera_pair() -> ToolResult:
+        """Take fresh pictures with both assigned lab cameras at the current position;
+        neither moves the stage nor dispenses. Read the returned image paths and timing
+        evidence. Use capture_registered_pair for a calibrated scientific observation."""
+        result = service.act(Command(action="capture_camera_pair"))
+        run = result["run"]
+        if run["status"] != "completed":
+            return ToolResult(structured_content=result)
+        pair = run["observations"][0]
+        contents = [json.dumps({"run_id": run["id"], "mode": run["mode"], "images": pair["images"],
+                                "registered": pair["registered"], "frame_times": pair["frame_times"]})]
+        directory = service.runner.root / "runs" / run["id"] / "captures" / pair["capture_id"]
+        for relative in pair["images"]:
+            path = (service.runner.root / relative).resolve(strict=True)
+            if path.parent != directory or path.suffix.lower() not in (".jpg", ".png"):
+                raise ValueError("Unexpected camera artifact path.")
+            contents.append(Image(path=path))
+        return ToolResult(content=contents, structured_content=result)
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
     def list_experiments() -> dict:
@@ -286,9 +425,11 @@ def experiment_server(service):
         return {"run_id": rid, "path": f"/instruments/{rid}/"}
 
     @mcp.tool
-    def create_experiment(goal: str, language: Literal["en", "hy"] = "en") -> dict:
-        """Prepare a scientific plan or a manual head movement preview, without moving or dispensing."""
-        return service.act(Command(action="create", goal=goal, language=language))
+    async def create_experiment(goal: str, ctx: Context, language: Literal["en", "hy"] = "en",
+                                speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
+        """Prepare a scientific plan or manual move with this run's operator-selected speeds.
+        Omit speeds to ask the operator. Use preview_cycle for ordered equipment steps."""
+        return await start_with_speeds(Command(action="create", goal=goal, language=language, speeds=speeds), ctx)
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
     def inspect_experiment(run_id: str) -> dict:
@@ -297,7 +438,7 @@ def experiment_server(service):
 
     @mcp.tool
     def refresh_motion_preview(run_id: str) -> dict:
-        """Read the printer pose again and prepare a new revision of a manual move."""
+        """Refresh the pose, calibration and readiness for an unapproved route or cycle."""
         return service.act(Command(action="refresh_motion", run_id=run_id))
 
     @mcp.tool
@@ -315,19 +456,22 @@ def experiment_server(service):
             if plan.get("purpose") == "manual_move" and not plan.get("motion_enabled"):
                 raise ValueError("This route is preview-only. Resolve the motion lock and refresh the preview before approval.")
             preview = {
-                key: plan.get(key)
+                key: plan[key]
                 for key in (
                     "objective",
+                    "steps",
                     "target_xy",
                     "routes",
                     "dose",
                     "limits",
                     "delegated",
                 )
+                if key in plan
             }
             question = (
                 f"Approve physical experiment {run_id}, revision {revision}?\n"
-                + json.dumps(preview, ensure_ascii=False)
+                + (cycle_review_text(plan, run["language"]) if plan.get("purpose") == "custom_cycle"
+                   else json.dumps(preview, ensure_ascii=False))
             )
             if ctx._is_modern_protocol():
                 key = f"approve_{run_id}_{revision}"
@@ -406,24 +550,52 @@ def experiment_server(service):
         return service.act(Command(action="capture_pair"))
 
     @mcp.tool
-    def preview_pump_off_rehearsal() -> dict:
+    async def preview_pump_off_rehearsal(ctx: Context, speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
         """Preview the deposition approach and return with all pumps off; start only on explicit approval."""
-        return service.act(Command(action="rehearsal"))
+        return await start_with_speeds(Command(action="rehearsal", speeds=speeds), ctx)
 
     @mcp.tool
-    def preview_four_pump_cycle(language: Literal["en", "hy"] = "en") -> dict:
+    async def preview_four_pump_cycle(ctx: Context, language: Literal["en", "hy"] = "en",
+                                      speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
         """Preview home, nozzle, four sequential 100% two-second pulses at X100 Y100 Z2, Raman at Z5 and return home."""
-        return service.act(Command(action="four_pump_cycle", language=language))
+        return await start_with_speeds(Command(action="four_pump_cycle", language=language, speeds=speeds), ctx)
 
     @mcp.tool
-    def preview_pump(channel: int, power_pct: int, seconds: float) -> dict:
-        """Preview a timed pump run at the current outlet. Negative PWM means reverse."""
-        return service.act(Command(action="manual_pump", channel=channel, power_pct=power_pct, seconds=seconds))
+    async def preview_cycle(steps: CycleSteps, ctx: Context, language: Literal["en", "hy"] = "en",
+                            speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
+        """Preview an ordered experiment without moving or dispensing. Translate the
+        operator's instructions into pump, move, capture or home steps in order.
+        Resolve named targets to confirmed bed XY in mm before calling. A pump step
+        positions that outlet and pulses it at its commissioned height. Ask the operator
+        for XY and Z speeds for every new run, including repeats. Omit speeds to ask here,
+        or pass the values the operator selected for this run. The final step returns home.
+        Include captures when requested. Show the returned route, settings
+        and blockers to the operator. Approval of the exact revision is separate."""
+        return await start_with_speeds(Command(action="custom_cycle", steps=steps, language=language, speeds=speeds), ctx)
 
     @mcp.tool
-    def inspect_slide(detection: Literal["detect_glass", "detect_drops"], run_id: str | None = None, capture_id: str | None = None) -> dict:
+    async def preview_pump(channel: int, power_pct: int, seconds: float, ctx: Context,
+                           target_xy: XY | None = None, speeds: CycleSpeeds | None = None,
+                           language: Literal["en", "hy"] = "en") -> dict | InputRequiredResult:
+        """Preview timed pump activation; approve the returned revision to execute.
+        With bed target_xy in mm, position the outlet at its calibrated height, pulse
+        forward and return home. Ask for XY/Z speeds for each positioned run.
+        Without a target, pulse at the current position if manual pumping is enabled.
+        Negative power selects reverse for current-position pulses."""
+        if target_xy is not None:
+            step = {"action": "pump", "target_xy": target_xy, "channel": channel,
+                    "power_pct": power_pct, "seconds": seconds}
+            return await start_with_speeds(Command(action="custom_cycle", steps=[step], speeds=speeds,
+                                                   language=language), ctx)
+        return service.act(Command(action="manual_pump", channel=channel, power_pct=power_pct,
+                                   seconds=seconds, language=language))
+
+    @mcp.tool
+    async def inspect_slide(detection: Literal["detect_glass", "detect_drops"], ctx: Context,
+                            run_id: str | None = None, capture_id: str | None = None,
+                            speeds: CycleSpeeds | None = None) -> dict | InputRequiredResult:
         """Inspect a saved pair or request a new registered capture with reviewed positioning."""
-        return service.act(Command(action=detection, run_id=run_id, capture_id=capture_id))
+        return await start_with_speeds(Command(action=detection, run_id=run_id, capture_id=capture_id, speeds=speeds), ctx)
 
     @mcp.tool
     def all_pumps_off() -> dict:
@@ -452,6 +624,33 @@ def summaries(runner):
 def app_for(runner, *, worker=True):
     service = Service(runner)
     mcp_app = experiment_server(service).http_app(path="/")
+    printer_login_lock = Lock()
+    printer_login_process = None
+
+    def open_printer_login():
+        nonlocal printer_login_process
+        if runner.mode != "hardware" or sys.platform != "win32":
+            raise HTTPException(409, "Printer sign-in is available on the Windows hardware service.")
+        from .hardware import windows_ssh
+        host = os.getenv("SSH_HOST", "")
+        with printer_login_lock:
+            try:
+                windows_ssh.destination(host)
+                windows_ssh.plink_path()
+                if windows_ssh.shared_session(host):
+                    # Plink opens its sharing pipe before the operator authenticates.
+                    return {"status": "pending"}
+                if printer_login_process is not None and printer_login_process.poll() is None:
+                    return {"status": "pending"}
+                printer_login_process = subprocess.Popen(
+                    [sys.executable, "-m", "lab_runtime.hardware.windows_ssh"],
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise HTTPException(503, "Timed out checking the printer sign-in session.") from error
+            except (OSError, RuntimeError, ValueError) as error:
+                raise HTTPException(409, str(error)) from error
+        return {"status": "opened"}
 
     @asynccontextmanager
     async def lifespan(app):
@@ -498,6 +697,17 @@ def app_for(runner, *, worker=True):
     @app.get("/api/status")
     def status():
         return service.status()
+
+    @app.post("/api/printer/login")
+    async def printer_login(req: Request):
+        if req.headers.get("origin") != str(req.base_url).rstrip("/"):
+            raise HTTPException(403, "Open printer sign-in from the local dashboard.")
+        if req.query_params:
+            raise HTTPException(400, "Printer sign-in takes no parameters.")
+        async for chunk in req.stream():
+            if chunk:
+                raise HTTPException(400, "Printer sign-in takes no parameters.")
+        return await asyncio.to_thread(open_printer_login)
 
     @app.get("/api/runs")
     def runs():

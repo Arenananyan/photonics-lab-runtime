@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "photonics_lab_hardware": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8876/mcp/"
+    }
+  }
+}

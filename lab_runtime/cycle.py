@@ -1,0 +1,74 @@
+"""Public step schema shared by the chat tool, HTTP API and device planner."""
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from .hardware.printer_policy import MAX_ABSOLUTE_XY_SPEED, MAX_Z_SPEED
+
+
+class CycleSpeeds(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    xy_mm_s: Annotated[float, Field(gt=0, le=MAX_ABSOLUTE_XY_SPEED)]
+    z_mm_s: Annotated[float, Field(gt=0, le=MAX_Z_SPEED)]
+
+
+class Step(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+Coordinate = Annotated[float, Field(allow_inf_nan=False)]
+XY = Annotated[list[Coordinate], Field(min_length=2, max_length=2)]
+XYZ = Annotated[list[Coordinate], Field(min_length=3, max_length=3)]
+
+
+class PumpStep(Step):
+    action: Literal["pump"]
+    channel: Annotated[int, Field(ge=1, le=4)]
+    target_xy: XY = Field(description="Outlet target in bed millimetres [X, Y].")
+    target_z_mm: float | None = Field(default=None, description="Optional confirmation of the calibrated absolute printer Z.")
+    power_pct: Annotated[int, Field(ge=1, le=100)]
+    seconds: Annotated[float, Field(gt=0)]
+
+
+class MoveStep(Step):
+    action: Literal["move"]
+    tool: Literal["nozzle", "raman"]
+    target_xyz: XYZ = Field(description="Tool target X, Y in bed millimetres, followed by absolute printer Z.")
+
+
+class CaptureStep(Step):
+    action: Literal["capture"]
+
+
+class HomeStep(Step):
+    action: Literal["home"]
+
+
+CycleStep = Annotated[PumpStep | MoveStep | CaptureStep | HomeStep, Field(discriminator="action")]
+CycleSteps = Annotated[list[CycleStep], Field(min_length=1, max_length=100)]
+_steps = TypeAdapter(CycleSteps)
+
+
+def normalized_steps(values):
+    return [step.model_dump(exclude_none=True) for step in _steps.validate_python(values)]
+
+
+class PumpSite(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    target_xy: XY
+    pump_working_z_mm: Annotated[dict[Literal["1", "2", "3", "4"], Coordinate], Field(min_length=1)]
+
+
+_sites = TypeAdapter(list[PumpSite])
+
+
+def site_heights(profile):
+    """Index point-specific calibration. An ambiguous site must never supply an executable Z."""
+    heights = {}
+    for site in _sites.validate_python(profile.get("pump_sites", []), strict=True):
+        point = tuple(site.target_xy)
+        if point in heights:
+            raise ValueError(f"Duplicate pump_sites calibration at bed XY {list(point)}.")
+        heights[point] = site.pump_working_z_mm
+    return heights

@@ -6,6 +6,7 @@ import threading
 from fastmcp import Client, FastMCP
 
 from .devices import Devices
+from .manual_motion import ToolTarget
 
 
 def device_server(owner):
@@ -20,6 +21,11 @@ def device_server(owner):
     async def permit() -> dict:
         """Read the cancellation generation for a pending physical step."""
         return await asyncio.to_thread(owner.call, "permit", {})
+
+    @server.tool
+    async def resolve_tool_coordinates(args: ToolTarget) -> dict:
+        """Convert a tool's bed XY into printer coordinates using its current calibration."""
+        return await asyncio.to_thread(owner.call, "resolve_tool_coordinates", args.model_dump())
 
     @server.tool
     async def preview(args: dict) -> dict:
@@ -67,6 +73,11 @@ def device_server(owner):
         return await asyncio.to_thread(owner.call, "capture", args)
 
     @server.tool
+    async def capture_raw_pair(run_id: str) -> dict:
+        """Acquire two fresh lab camera images at the current position."""
+        return await asyncio.to_thread(owner.call, "capture_raw_pair", {"run_id": run_id})
+
+    @server.tool
     async def stop_channel(channel: int) -> dict:
         """Stop one idle or unreserved Nano channel."""
         return await asyncio.to_thread(owner.call, "stop_channel", {"channel": channel})
@@ -99,7 +110,7 @@ class DeviceClient:
         # A new lightweight in-memory transport per call permits a pump stop while an
         # independent movement is awaiting confirmation. All transports share one owner.
         async with Client(self.server) as client:
-            arguments = {"args": args} if name in {"capture", "preview"} else args
+            arguments = {"args": args} if name in {"capture", "preview", "resolve_tool_coordinates"} else args
             result = await client.call_tool(name, arguments)
             return result.data
 

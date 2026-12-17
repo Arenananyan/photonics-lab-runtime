@@ -93,8 +93,15 @@ class Experiment:
 
     def connections(self):
         """Check the printer and local USB device without opening the pump serial port."""
-        usb = os.environ.get("PUMP_PORT")
-        result = {"pump_usb_present": bool(usb and os.path.exists(usb)) if usb and not self.simulation_only else None,
+        usb = os.environ.get("PUMP_PORT") or os.environ.get("LAB_PUMP_PORT")
+        present = None
+        if usb and not self.simulation_only:
+            if os.name == "nt":
+                from serial.tools import list_ports
+                present = any(port.device.casefold() == usb.casefold() for port in list_ports.comports())
+            else:
+                present = os.path.exists(usb)
+        result = {"pump_usb_present": present,
                   "observed_at": datetime.now(timezone.utc).isoformat(), "printer": "unknown"}
         if self.simulation_only or not self.available()["printer_available"]:
             return result

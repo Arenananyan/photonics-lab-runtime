@@ -52,6 +52,53 @@ The workspace includes **Detect glass**, **Detect drops**, and a pump form in En
 
 Detection uses the selected stereo pair when available. From a new request, the service captures a fresh pair. If the printer is away from the registered camera pose, the operator reviews and approves the positioning move first. Select a numbered drop to highlight it in both views. The Experiment MCP exposes the same operations through `preview_pump` and `inspect_slide`.
 
+## Use it in ChatGPT Desktop
+
+Run the hardware service on this computer on port 8876. Install the local
+**Photonics Lab** plugin once from the root of this repository:
+
+```sh
+codex plugin marketplace add .
+codex plugin add photonics-lab@photonicsai-lab
+```
+
+In a new desktop chat, select **Photonics Lab** and describe the experiment in
+Armenian or English. For example, ask for a preview of pump 1 at 50% for
+5 seconds at your specified bed coordinates, followed by pump 4 at 100% for
+10 seconds at the same point. Give the printer's XY travel speed and Z travel
+speed in mm/s for this run. The plugin asks for any missing speed before
+preparing the preview, including when repeating an earlier experiment. The
+runtime checks the device limits and displays both speeds, the route and dose
+for each step, and the final return home. Each repeat gets its own preview
+and approval. Earlier runs retain their recorded routes. A blocked plan lists
+the settings or hardware that need attention. Approve an executable revision through the
+operator form or the [local dashboard](http://127.0.0.1:8876/). Keep the
+lab service running while the experiment executes.
+
+For an individual instrument task, ask for the tool coordinates at a bed
+point (`calculate_tool_coordinates`), a head movement preview
+(`preview_head_move`), or a timed pulse (`preview_pump`). A pulse with
+`target_xy` uses the reviewed route to position the outlet and return home.
+A current-position pulse requires standalone pump operation to be enabled.
+Each executable movement or pulse goes through the same
+`approve_revision` review. Ask for a raw camera pair (`capture_camera_pair`)
+to see the current view, a registered pair (`capture_registered_pair`) for
+measurement, or glass and drop detection (`inspect_slide`).
+
+### Share the desktop plugin
+
+Share the repository link with your colleague. After cloning it and installing
+the runtime, they can run the two plugin installation commands above on their
+computer. To try the plugin with simulated instruments, start the replay
+service on the port the desktop plugin uses.
+
+```sh
+python -m lab_runtime --mode simulation --scientist replay --port 8876 --data .lab-data/desktop-simulation
+```
+
+The plugin connects to the service running on that computer. Access to a
+shared physical bench requires a separate authenticated operator connection.
+
 ## Use it from Codex
 
 The experiment MCP uses streamable HTTP on **http://127.0.0.1:8874/mcp/**. The project includes a scoped Codex configuration. To register it in a new Codex installation, use:
@@ -72,6 +119,30 @@ In a Codex session with that server enabled, ask “Show my active lab experimen
 - **Adding instruments.** Extend the equipment capability list and device MCP with typed inputs, evidence-bearing results, and a simulator. Give the Executor the appropriate validation and approval rules, then expose the capability to the Scientist. The web and Codex clients share the same experiment interface. Raman acquisition is currently unavailable in hardware. The simulation-only spectral fixture writes an explicitly synthetic CSV. A physical Raman adapter will require the instrument interface, verified settings/readback and focus calibration.
 
 ## Commission the lab equipment
+
+### Windows connection checks
+
+Install the runtime in a Python 3.12+ virtual environment. In PowerShell, set
+`$env:SSH_HOST` to the printer's LAN address and `$env:LAB_PUMP_PORT` to the
+identified Nano COM port. Start the dashboard from the repository:
+
+```powershell
+.\.venv\Scripts\python -X utf8 -m lab_runtime --mode hardware --port 8876 --data .lab-data/hardware
+```
+
+At [the hardware dashboard](http://127.0.0.1:8876/), a compatible stock Creality
+printer can report its live XYZ position over its dashboard connection. To
+preview printer moves on Windows, install PuTTY Plink and select **Sign in for
+motion**. Complete the SSH login in the Windows console and leave it open.
+The Nano
+reports its firmware and supported channels. **All instrument controls** offers
+camera preview in the browser. Registered stereo measurement uses the commissioned
+Mac capture driver. With AvaSoftX installed, the runtime
+lists USB spectrometers by serial number. Set `LAB_AVASPEC_DLL` if the vendor
+library is in a different location. Spectrum acquisition requires a measurement
+adapter. The hardware MCP endpoint is `http://127.0.0.1:8876/mcp/`.
+
+### Lab Mac
 
 Configure the registered cameras and their bed calibration, the authenticated printer connection, the identified Nano port, and the measured outlet working height. The hardware and optics notes describe the environment variables and how measurements are obtained. [Equipment setup](lab_runtime/hardware/README.md) · [Stereo camera setup](lab_runtime/vision_vendor/README.md)
 

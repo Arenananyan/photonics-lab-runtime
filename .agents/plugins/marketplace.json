@@ -1,0 +1,10 @@
+{
+  "name": "photonicsai-lab",
+  "interface": { "displayName": "PhotonicsAI Lab" },
+  "plugins": [
+    {
+      "name": "photonics-lab",
+      "source": { "source": "local", "path": "./plugins/photonics-lab" }
+    }
+  ]
+}

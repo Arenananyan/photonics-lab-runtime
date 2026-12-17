@@ -7,6 +7,32 @@ its current position and checks the entire route before the operator approves.
 import math
 import re
 import unicodedata
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+ToolName = Literal["nozzle", "pump_1", "pump_2", "pump_3", "pump_4", "raman"]
+
+
+class ToolTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    tool: ToolName
+    x: float = Field(description="Bed X of the tool tip or Raman spot, in mm.")
+    y: float = Field(description="Bed Y of the tool tip or Raman spot, in mm.")
+    z: float | None = Field(default=None, description="Optional absolute printer Z in mm.")
+
+    def frame(self):
+        if self.tool == "nozzle":
+            return {"frame": "absolute"}
+        if self.tool == "raman":
+            return {"frame": "raman_absolute"}
+        return {"frame": "pump_absolute", "channel": int(self.tool.removeprefix("pump_"))}
+
+    def motion(self):
+        if self.z is None:
+            raise ValueError("Specify the absolute printer Z before previewing a tool move.")
+        return {**self.frame(), "axes": {"x": self.x, "y": self.y, "z": self.z}}
 
 
 NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "photonics-lab",
+  "version": "0.3.0",
+  "description": "Plan, review and approve experiments on the local PhotonicsAI lab runtime.",
+  "author": { "name": "PhotonicsAI" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Photonics Lab",
+        "shortDescription": "Plan and review lab runs",
+        "defaultPrompt": "Help me plan an experiment on the local PhotonicsAI lab."
+      }
+    }
+  }
+}

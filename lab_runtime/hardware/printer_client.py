@@ -1,4 +1,4 @@
-"""Mac-side SSH transport and simulation. No hardware access at import."""
+"""Operator-side SSH transport and simulation. No hardware access at import."""
 import copy
 import json
 import os
@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
+
+from . import windows_ssh
 
 from .printer_policy import DEFAULT_Z_SPEED, SafetyError, number, check_execution_state, check_state, fixed_z_offset, mesh_active, plan, plan_absolute, plan_xy_start, same_position, travel_limits
 from .printer_watchdog import AUDITED_HOMING_SIGNATURE, homing_state, validate_request
@@ -15,6 +18,10 @@ class PrinterError(RuntimeError):
     def __init__(self, message, details=None):
         super().__init__(message)
         self.details = details or {}
+
+
+class PrinterLoginRequired(PrinterError):
+    """The Windows operator needs to open the shared printer connection."""
 
 
 def mock_state():
@@ -112,6 +119,7 @@ class SSHPrinter:
     simulated = False
 
     def __init__(self):
+        self.windows = sys.platform == 'win32'
         self.host = os.getenv('SSH_HOST', '')
         self.control = os.getenv('SSH_CONTROL_PATH', '/tmp/photonics-printer-control')
         self.python = '/usr/share/klippy-env/bin/python'
@@ -119,18 +127,20 @@ class SSHPrinter:
             raise PrinterError('Set SSH_HOST to your printer IP in this terminal before using hardware.')
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', self.host):
             raise PrinterError('Invalid SSH_HOST')
-        if not self.control.startswith('/') or any(ord(c) < 32 for c in self.control):
+        if not self.windows and (not self.control.startswith('/') or any(ord(c) < 32 for c in self.control)):
             raise PrinterError('SSH_CONTROL_PATH must be an absolute path without control characters')
 
     def arguments(self):
-        return ['ssh', '-F', '/dev/null', '-S', self.control, '-o', 'BatchMode=yes',
+        if self.windows:
+            return [windows_ssh.plink_path(), '-ssh', '-2', '-batch', '-share', '-noagent', '-T', '-a', '-x']
+        return ['ssh', '-F', os.devnull, '-S', self.control, '-o', 'BatchMode=yes',
                 '-o', 'ControlMaster=no', '-o', 'ProxyCommand=false',
                 '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5']
 
     def source(self):
         root = Path(__file__).parent
-        policy = (root / 'printer_policy.py').read_text()
-        guard = (root / 'printer_watchdog.py').read_text()
+        policy = (root / 'printer_policy.py').read_text(encoding='utf-8')
+        guard = (root / 'printer_watchdog.py').read_text(encoding='utf-8')
         return ("import sys, types\n"
                 "policy = types.ModuleType('printer_policy')\n"
                 "exec(" + repr(policy) + ", policy.__dict__)\n"
@@ -144,10 +154,18 @@ class SSHPrinter:
             raise PrinterError('Request is too large')
         destination = 'root@' + self.host
         try:
-            check = subprocess.run(self.arguments() + ['-O', 'check', destination],
-                                   capture_output=True, text=True, timeout=5)
-            if check.returncode:
-                raise PrinterError('Shared SSH session unavailable. Open the commissioned SSH control socket on the lab Mac.')
+            if self.windows:
+                try:
+                    signed_in = windows_ssh.shared_session(self.host)
+                except RuntimeError as error:
+                    raise PrinterError(str(error)) from error
+                if not signed_in:
+                    raise PrinterLoginRequired('Select Sign in for motion on the lab dashboard and keep the printer sign-in window open.')
+            else:
+                check = subprocess.run(self.arguments() + ['-O', 'check', destination],
+                                       capture_output=True, timeout=5)
+                if check.returncode:
+                    raise PrinterError('Shared SSH session unavailable. Open the commissioned SSH control socket on the lab Mac.')
             # Embedded SSH servers may reject long exec commands and close the
             # shared connection. Send code as one JSON line on stdin, followed
             # by the request. Read both through the same buffered stream so
@@ -156,15 +174,14 @@ class SSHPrinter:
                          "exec(compile(json.loads(sys.stdin.buffer.readline(1048577)), "
                          "'<photonics-watchdog>', 'exec'), {'__name__': '__main__'})")
             remote = shlex.quote(self.python) + ' -c ' + shlex.quote(bootstrap)
-            wire_input = json.dumps(self.source()) + '\n' + payload
+            wire_input = (json.dumps(self.source()) + '\n' + payload).encode('ascii')
             result = subprocess.run(self.arguments() + [destination, remote], input=wire_input,
-                                    capture_output=True, text=True,
+                                    capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                     timeout=315 if action in ('run', 'absolute-move', 'home', 'xy-start') else 10)
             if result.returncode:
-                detail = result.stderr.strip()[:400]
+                detail = result.stderr.decode('utf-8', errors='replace').strip()[:400]
                 if not detail and result.returncode == 255:
-                    detail = ('Connection closed while starting or running the printer helper (exit 255). '
-                              'Check the connect tab for details, then reopen the commissioned SSH control socket.')
+                    detail = 'Connection closed while starting or running the printer helper (exit 255). Reopen the printer SSH session.'
                 raise PrinterError('SSH failed: ' + (detail or 'exit %s' % result.returncode))
             reply = json.loads(result.stdout)
             if not isinstance(reply, dict) or not isinstance(reply.get('ok'), bool):
@@ -201,6 +218,9 @@ def run_prepared(printer, steps, speed, prepared):
         request['expected_limits_mm'] = prepared['firmware_limits_mm']
     try:
         reply = printer.request(request)
+    except PrinterLoginRequired:
+        # The local sign-in check failed before opening a watchdog channel.
+        raise
     except (PrinterError, OSError, KeyboardInterrupt) as exc:
         # The on-printer watchdog is the primary monitor. This second stop path
         # helps when the Mac process loses its reply or the user presses Ctrl-C.

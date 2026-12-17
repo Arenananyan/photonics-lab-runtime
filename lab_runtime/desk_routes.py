@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 from .workbench import ASSETS
@@ -26,8 +26,12 @@ def mount_desk(app, runner):
 
     @app.get("/instruments/{rid}/", response_class=HTMLResponse)
     def page(rid: str):
+        if rid != desk.run_id:
+            run = runner.store.get(rid)
+            if run.get("protocol") == "workbench":
+                return RedirectResponse("/?run=" + run["id"], status_code=303)
         with desk.request(rid):
-            content = (ASSETS / "index.html").read_text()
+            content = (ASSETS / "index.html").read_text(encoding="utf-8")
             if runner.mode == "simulation":
                 content = content.replace("</head>", '<script src="virtual-cameras.js"></script></head>')
                 content = content.replace('class="topbar"', 'class="topbar" aria-label="Simulation"')

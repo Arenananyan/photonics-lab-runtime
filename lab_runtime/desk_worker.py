@@ -1,7 +1,8 @@
-"""Process-isolated instrument desk with a private Unix socket and a parent lifetime pipe."""
+"""Process-isolated instrument desk with private command sockets and a parent lifetime pipe."""
 import json
 import os
 from pathlib import Path
+import socket
 import socketserver
 import subprocess
 import sys
@@ -15,6 +16,9 @@ MAX_BODY = 24 * 1024 * 1024
 
 def main():
     path, folder, mode, provider, scene = sys.argv[1:]
+    if os.name == "nt" and mode == "hardware":
+        # Keep the parent's exclusive-open hardware handle alive until worker exit.
+        os.set_handle_inheritable(int(os.environ.pop("LAB_DESK_OWNER_HANDLE")), False)
     simulation = mode == "simulation"
     if simulation:
         os.environ.pop("LAB_RAMAN_XY_PROFILE", None)
@@ -68,6 +72,8 @@ def main():
         if action == "exposure":
             if simulation:
                 return {"ok": True}
+            if os.name == "nt":
+                raise ValueError("The lab camera exposure preset is unavailable on Windows.")
             script = "camera-exposure-macos.sh" if sys.platform == "darwin" else "camera-exposure.sh"
             result = subprocess.run(["bash", ROOT / script], capture_output=True, timeout=30)
             if result.returncode:
@@ -104,6 +110,21 @@ def main():
                 reply = {"error": str(error)}
             self.wfile.write(json.dumps(reply, allow_nan=False).encode() + b"\n")
 
+    if os.name == "nt":
+        class SharedSockets(socketserver.ThreadingMixIn, socketserver.BaseServer):
+            def shutdown_request(self, request):
+                request.close()
+
+        with SharedSockets(None, Handler) as server:
+            print("ready", os.getpid(), flush=True)
+            try:
+                for line in sys.stdin.buffer:
+                    request = socket.fromshare(bytes.fromhex(line.decode("ascii")))
+                    server.process_request(request, None)
+            finally:
+                desk.pump.close()
+        return
+
     class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = False
 
@@ -113,7 +134,7 @@ def main():
             server.shutdown()
 
         threading.Thread(target=parent_closed, daemon=True).start()
-        print("ready", flush=True)
+        print("ready", os.getpid(), flush=True)
         try:
             server.serve_forever(poll_interval=.1)
         finally:

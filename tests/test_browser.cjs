@@ -13,6 +13,145 @@ try {
 } catch {}
 const root = path.resolve(__dirname, "..");
 
+test("Custom cycle review groups travel and doses by step and approves one refreshed revision", {skip: !chromium}, async t => {
+  const browser = await chromium.launch(process.env.LAB_CHROMIUM ? {executablePath: process.env.LAB_CHROMIUM} : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const origin = "http://127.0.0.1:8481";
+  const run = {id: "a".repeat(32), mode: "hardware", revision: 1, goal: "Two pumps and a photograph",
+    status: "awaiting_approval", protocol: "custom_cycle"};
+  const first = {channel: 1, power_pct: 50, seconds: 5};
+  const last = {channel: 4, power_pct: 100, seconds: 10};
+  run.plan = {
+    purpose: "custom_cycle", blockers: ["cycleWorkingZ"], speeds: {xy_mm_s: 18, z_mm_s: 3},
+    steps: [{action: "pump", target_xy: [100, 100], ...first}, {action: "capture"},
+      {action: "pump", target_xy: [100, 100], ...last}, {action: "home"}],
+    routes: [
+      {step_index: 0, action: "pump", tool_target: [100,100,null], printer_xy: [102,96], end: null, dose_after_arrival: first},
+      {step_index: 1, action: "capture", end: [100,222.94,200], capture_after_arrival: true},
+      {step_index: 2, action: "lift", start: [100,222.94,200], end: [100,222.94,200], waypoints: []},
+      {step_index: 2, action: "pump", tool_target: [100,100,2], end: [57,123,2], dose_after_arrival: last},
+      {step_index: 3, action: "home", start: [57,123,2], end: [100,222,200],
+        waypoints: [[57,123,200],[100,222,200]], speeds_mm_s: [3,18]},
+    ],
+  };
+  const commands = [];
+  await page.route(origin + "/**", async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/api/status") return route.fulfill({json: {mode: "hardware", printer: {connected: true}}});
+    if (pathname === "/api/runs") return route.fulfill({json: {runs: [run], chat_deletion: true}});
+    if (pathname === "/api/runs/" + run.id) return route.fulfill({json: run});
+    if (pathname === "/api/action") {
+      const cmd = route.request().postDataJSON();
+      commands.push(cmd);
+      if (cmd.action === "create") return route.fulfill({json: {speeds_required: true}});
+      if (cmd.action === "four_pump_cycle") {
+        run.status = "awaiting_approval";
+        run.plan = {purpose: "four_pump_cycle", speeds: cmd.speeds, blockers: [], routes: []};
+      } else if (cmd.action === "refresh_motion") {
+        run.revision++;
+        run.plan.blockers = [];
+        Object.assign(run.plan.routes[0], {tool_target: [100,100,2], end: [102,96,2]});
+      } else if (cmd.action === "approve") {
+        run.approved_revision = cmd.revision;
+        run.status = "running";
+      }
+      return route.fulfill({json: {run}});
+    }
+    const file = pathname === "/" ? "index.html" : path.basename(pathname);
+    const asset = path.join(root, "lab_runtime", "static", file);
+    return fs.existsSync(asset) ? route.fulfill({path: asset}) : route.fulfill({status: 404});
+  });
+  await page.goto(origin + "/?run=" + run.id);
+  const approve = page.getByRole("button", {name: "Approve the full cycle", exact: true});
+  await approve.waitFor();
+  assert.ok(await approve.isDisabled());
+  const sections = page.locator("#plan section");
+  assert.deepEqual(await sections.locator("h3").allTextContents(), ["1. Pump 1", "2. Capture registered pair", "3. Pump 4", "4. Return home"]);
+  assert.match(await page.locator("#plan").innerText(), /XY travel speed \(mm\/s\)\s+18/);
+  assert.match(await page.locator("#plan").innerText(), /Z lift\/lower speed \(mm\/s\)\s+3/);
+  assert.match(await sections.last().innerText(), /Z 200 mm · 3 mm\/s[\s\S]*X 100\s+Y 222\s+Z 200 mm · 18 mm\/s/);
+  assert.match(await sections.nth(0).innerText(), /X 100\s+Y 100\s+Z Unknown/);
+  assert.match(await sections.nth(0).innerText(), /X 102\s+Y 96/);
+  assert.match(await sections.nth(0).innerText(), /Pump 1 · 50% · 5 s/);
+  assert.match(await sections.nth(1).innerText(), /Capture a stereo pair after arrival/);
+  assert.match(await sections.nth(2).innerText(), /Pump 4 · 100% · 10 s/);
+  await page.locator("#language").click();
+  assert.match(await page.locator("#plan").innerText(), /XY շարժման արագություն \(մմ\/վ\)\s+18/);
+  assert.match(await sections.last().innerText(), /4\. Վերադառնալ տուն/);
+  await page.locator("#language").click();
+  await page.getByRole("button", {name: "Refresh motion preview"}).click();
+  await page.getByText("Revision 2", {exact: true}).waitFor();
+  await approve.click();
+  await page.getByText("Running", {exact: true}).waitFor();
+  assert.deepEqual(commands.map(c => [c.action, c.revision]), [["refresh_motion", undefined], ["approve", 2]]);
+  await page.locator("#new").click();
+  await page.getByRole("button", {name: "Preview four-pump cycle"}).click();
+  const xySpeed = page.getByLabel("XY travel speed (mm/s)");
+  const zSpeed = page.getByLabel("Z lift/lower speed (mm/s)");
+  await xySpeed.fill("12");
+  await page.getByRole("button", {name: "Preview cycle", exact: true}).click();
+  assert.equal(commands.length, 2);
+  assert.equal(await zSpeed.evaluate(el => el.validity.valueMissing), true);
+  await page.getByRole("button", {name: "Cancel", exact: true}).click();
+  await page.locator("#goal").fill("four-pump cycle");
+  await page.locator("#make-plan").click();
+  await xySpeed.waitFor();
+  assert.equal(await xySpeed.inputValue(), "");
+  await xySpeed.fill("24");
+  await zSpeed.fill("4");
+  await page.getByRole("button", {name: "Preview cycle", exact: true}).click();
+  await approve.waitFor();
+  assert.deepEqual(commands.at(-1), {action: "four_pump_cycle", language: "en", speeds: {xy_mm_s: 24, z_mm_s: 4}});
+  assert.equal(await page.locator("#cycle-speed-prompt").isVisible(), false);
+  assert.match(await page.locator("#plan").innerText(), /Z lift\/lower speed \(mm\/s\)\s+4/);
+});
+
+test("Windows printer sign-in uses a separate operator action", {skip: !chromium}, async (t) => {
+  const browser = await chromium.launch(process.env.LAB_CHROMIUM ? {executablePath: process.env.LAB_CHROMIUM} : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const origin = "http://127.0.0.1:8481";
+  const status = {mode: "hardware", printer: {connected: false, windows_login: true,
+    telemetry: {available: true, url: "http://printer.local/", pose: [12, 34, 56]}}};
+  const actions = [];
+  await page.route(origin + "/**", route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/api/status") return route.fulfill({json: status});
+    if (pathname === "/api/runs") return route.fulfill({json: {runs: [], chat_deletion: true}});
+    if (pathname.startsWith("/api/")) {
+      actions.push([pathname, route.request().method(), route.request().postData()]);
+      if (actions.length === 2) {
+        status.printer.connected = true;
+        status.printer.windows_login = false;
+        return route.fulfill({json: {status: "pending"}});
+      }
+      return route.fulfill({json: {status: "opened"}});
+    }
+    const file = pathname === "/" ? "index.html" : path.basename(pathname);
+    const asset = path.join(root, "lab_runtime", "static", file);
+    return fs.existsSync(asset) ? route.fulfill({path: asset}) : route.fulfill({status: 404});
+  });
+  await page.goto(origin);
+  const button = page.getByRole("button", {name: "Sign in for motion", exact: true});
+  await button.waitFor();
+  const printer = page.locator("#devices .device").filter({hasText: "Position connected"});
+  assert.equal(await printer.getAttribute("data-ok"), "true");
+  await button.click();
+  await page.getByText(/If it says “Access granted\. Press Return”, press Enter/).waitFor();
+  assert.deepEqual(actions, [["/api/printer/login", "POST", null]]);
+  await page.locator("#language").click();
+  await page.getByText(/Եթե տեսնում ես «Access granted\. Press Return», սեղմիր Enter/).waitFor();
+  await page.getByRole("button", {name: "Մուտք գործել՝ տպիչը շարժելու համար"}).click();
+  await page.getByText("Տպիչի մուտքն ակտիվ է։").waitFor();
+  assert.equal(await page.locator("#printer-login").isVisible(), false);
+  status.mode = "simulation";
+  status.printer.windows_login = true;
+  await page.reload();
+  await page.getByText("Դիրքի տվյալները հասանելի են").waitFor();
+  assert.equal(await page.locator("#printer-login").isVisible(), false);
+});
+
 test(
   "Web operator can approve a bounded simulation, inspect stereo images, reconnect and open a synthetic artifact",
   {

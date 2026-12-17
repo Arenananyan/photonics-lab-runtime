@@ -1,14 +1,14 @@
 """Reserve the lab for the interactive instrument desk and journal its commands."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
-import select
+from queue import Empty, Queue
 import socket
 import subprocess
 import sys
 import tempfile
-from threading import RLock
+from threading import Lock, RLock, Thread
 
 
 ASSETS = Path(__file__).with_name("desk") / "webcams"
@@ -18,7 +18,8 @@ class Workbench:
     def __init__(self, runner):
         self.runner = runner
         self.lock = RLock()
-        self.run_id = self.child = self.temp = None
+        self.pipe_lock = Lock()
+        self.run_id = self.child = self.temp = self.worker_pid = None
         self.inflight = 0
 
     def check_process(self):
@@ -44,7 +45,8 @@ class Workbench:
             run = r.create("Սարքերի կառավարում" if language == "hy" else "Instrument controls", language, protocol="workbench")
             self.run_id = rid = run["id"]
             try:
-                self.temp = tempfile.TemporaryDirectory(prefix="pai-", dir="/tmp")
+                if os.name != "nt":
+                    self.temp = tempfile.TemporaryDirectory(prefix="pai-", dir="/tmp")
                 owner = r.devices.owner
                 with owner.nano.lock:
                     owner.nano.close()
@@ -55,13 +57,41 @@ class Workbench:
                     ASSETS.parent / "vision/replacement-bed-20261212.json")}
                 if r.mode == "simulation":
                     env["RAMAN_BED_PROFILE"] = str(ASSETS.parent / "vision/replacement-bed-20261203.json")
-                self.child = subprocess.Popen(
-                    [sys.executable, "-m", "lab_runtime.desk_worker", self.socket_path, str(folder), r.mode, r.provider.name, scene],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
-                    pass_fds=(owner.owner.fileno(),) if owner.owner else (),
-                )
-                if not select.select([self.child.stdout], [], [], 20)[0] or self.child.stdout.readline() != b"ready\n":
+                options = {}
+                with ExitStack() as launch_handles:
+                    if owner.owner:
+                        if os.name == "nt":
+                            import msvcrt
+                            fd = os.dup(owner.owner.fileno())
+                            launch_handles.callback(os.close, fd)
+                            handle = msvcrt.get_osfhandle(fd)
+                            os.set_handle_inheritable(handle, True)
+                            startup = subprocess.STARTUPINFO()
+                            startup.lpAttributeList = {"handle_list": [handle]}
+                            options["startupinfo"] = startup
+                            env["LAB_DESK_OWNER_HANDLE"] = str(handle)
+                        else:
+                            options["pass_fds"] = (owner.owner.fileno(),)
+                    self.child = subprocess.Popen(
+                        [sys.executable, "-X", "utf8", "-m", "lab_runtime.desk_worker", self.socket_path,
+                         str(folder), r.mode, r.provider.name, scene],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, **options,
+                    )
+                # Windows select() cannot wait on a subprocess pipe.
+                ready = Queue(maxsize=1)
+                stdout = self.child.stdout
+                Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
+                try:
+                    message = ready.get(timeout=20).split()
+                except Empty:
+                    message = []
+                if len(message) != 2 or message[0] != b"ready" or not message[1].isdigit():
+                    # No command socket has been handed out during initialization.
+                    if self.child.poll() is None:
+                        self.child.terminate()
                     raise ValueError("Could not initialize the instrument desk.")
+                # On Windows, Popen.pid can identify the venv launcher rather than Python.
+                self.worker_pid = int(message[1])
             except BaseException:
                 self._close()
                 self._finish(rid, "Desk initialization failed.")
@@ -70,7 +100,7 @@ class Workbench:
 
     @property
     def socket_path(self):
-        return str(Path(self.temp.name) / "commands")
+        return str(Path(self.temp.name) / "commands") if self.temp else ""
 
     @contextmanager
     def request(self, rid):
@@ -85,9 +115,23 @@ class Workbench:
                 self.inflight -= 1
 
     def rpc(self, action, body):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(300)
-            sock.connect(self.socket_path)
+        timeout = 10 if action in {"status", "connections", "release"} else 300
+        with ExitStack() as connections:
+            if os.name == "nt":
+                # Only the child named in share() can import this private socket.
+                # Each request has its own connection so a stop can interrupt a pulse.
+                local, remote = socket.socketpair()
+                sock = connections.enter_context(local)
+                with remote:
+                    share = remote.share(self.worker_pid).hex().encode("ascii") + b"\n"
+                    with self.pipe_lock:
+                        self.child.stdin.write(share)
+                        self.child.stdin.flush()
+            else:
+                sock = connections.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                sock.settimeout(timeout)
+                sock.connect(self.socket_path)
+            sock.settimeout(timeout)
             sock.sendall(json.dumps([action, body], separators=(",", ":")).encode() + b"\n")
             with sock.makefile("rb") as stream:
                 raw = stream.readline()
@@ -145,7 +189,7 @@ class Workbench:
         if self.temp:
             self.temp.cleanup()
         self.runner.devices.owner.desk_reserved = False
-        self.child = self.temp = self.run_id = None
+        self.child = self.temp = self.run_id = self.worker_pid = None
 
     def shutdown(self):
         with self.lock:

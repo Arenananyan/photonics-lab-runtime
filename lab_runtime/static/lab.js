@@ -21,17 +21,29 @@ const copy = {
     "Ինչպե՞ս է փոխվում սլայդի վրա կաթիլի զբաղեցրած տեսանելի մակերեսը չորացման ընթացքում։",
   ],
   cyclePreview: ["Preview four-pump cycle", "Դիտել չորս պոմպերի ցիկլը"],
+  cycleSpeedHeading: ["Four-pump cycle speeds", "Չորս պոմպերի ցիկլի արագությունները"],
+  cycleSpeedPreview: ["Preview cycle", "Դիտել ցիկլը"],
+  positiveSpeed: ["Enter a speed greater than zero.", "Մուտքագրիր զրոյից մեծ արագություն։"],
+  cancel: ["Cancel", "Չեղարկել"],
   cycleHome: ["Go home", "Գնալ տուն"],
+  xy_mm_s: ["XY travel speed (mm/s)", "XY շարժման արագություն (մմ/վ)"],
+  z_mm_s: ["Z lift/lower speed (mm/s)", "Z բարձրացման և իջեցման արագություն (մմ/վ)"],
   cycleNozzle: ["Position the nozzle", "Դիրքավորել տպիչի ծայրը"],
   cycleRaman: ["Position the Raman head", "Դիրքավորել Ռամանի գլխիկը"],
   cycleReturn: ["Return home", "Վերադառնալ տուն"],
   cycleLift: ["Lift before changing tools", "Բարձրանալ մինչև գործիքը փոխելը"],
+  cyclePump: ["Pump {n}", "Պոմպ {n}"],
+  cycleCapture: ["Capture a stereo pair after arrival", "Դիրքին հասնելուց հետո նկարել զույգ կադր"],
+  cyclePathUnknown: ["Printer path unavailable", "Տպիչի ուղին հասանելի չէ"],
   cycleTool: ["Tool target", "Գործիքի թիրախ"],
   cycleDose: ["After arrival · Pump", "Դիրքին հասնելուց հետո · պոմպ"],
   cycleApprove: ["Approve the full cycle", "Հաստատել ամբողջ ցիկլը"],
   cyclePrinterOffline: ["Planned stops only. Refresh after the printer reconnects to check the path from its actual position.", "Ցուցադրված են նախատեսված դիրքերը։ Տպիչը միանալուց հետո թարմացրու՝ ընթացիկ դիրքից ուղին ստուգելու համար։"],
   cycleDosingLocked: ["Automatic dispensing is disabled on this service.", "Այս ծառայությունում ավտոմատ դոզավորումն անջատված է։"],
-  cycleWorkingZ: ["Hardware calibration must confirm Z2 for each outlet on this slide.", "Այս սլայդի համար չորս ելքերից յուրաքանչյուրի աշխատանքային Z2-ը պետք է հաստատված լինի կալիբրացիայում։"],
+  cycleWorkingZ: ["The dispensing height must match the calibrated working height for each selected outlet.", "Դոզավորման բարձրությունը պետք է համապատասխանի ընտրված յուրաքանչյուր ելքի կալիբրացված աշխատանքային բարձրությանը։"],
+  cyclePumpUnavailable: ["The pump controller must confirm the selected channels and pulse settings.", "Պոմպերի կարգավորիչը պետք է հաստատի ընտրված ալիքներն ու իմպուլսների պարամետրերը։"],
+  cyclePulseUnsupported: ["The pump controller cannot deliver the requested pulse settings.", "Պոմպերի կարգավորիչը չի կարող կատարել նշված պարամետրերով իմպուլսը։"],
+  cycleCameraUnavailable: ["The registered stereo cameras are unavailable.", "Կալիբրացված զույգ տեսախցիկներն անհասանելի են։"],
   makePlan: ["Prepare plan", "Կազմել պլան"],
   operatorInput: ["Operator input", "Պահանջվում է քո պատասխանը"],
   answer: ["Your answer", "Քո պատասխանը"],
@@ -56,6 +68,12 @@ const copy = {
   raman: ["Raman", "Ռաման"],
   ramanXY: ["Raman head X/Y (mm)", "Ռամանի գլխիկի X/Y (մմ)"],
   available: ["Available", "Հասանելի է"],
+  telemetryOnly: ["Position connected", "Դիրքի տվյալները հասանելի են"],
+  printerLogin: ["Sign in for motion", "Մուտք գործել՝ տպիչը շարժելու համար"],
+  printerLoginPending: ["Complete printer sign-in in the Windows console. If it says “Access granted. Press Return”, press Enter.", "Ավարտիր մուտքը Windows-ի հրամանային պատուհանում։ Եթե տեսնում ես «Access granted. Press Return», սեղմիր Enter։"],
+  printerLoginConnected: ["Printer sign-in is active.", "Տպիչի մուտքն ակտիվ է։"],
+  camerasDetected: ["Detected · stereo unverified", "Հայտնաբերված է · ստերեոզույգը չի ստուգվել"],
+  spectrometerDetected: ["Detected · acquisition unavailable", "Հայտնաբերված է · սպեկտրի գրանցումն անհասանելի է"],
   unavailable: ["Unavailable", "Անհասանելի է"],
   unknown: ["Unknown", "Անհայտ է"],
   connected: ["Connected", "Միացված է"],
@@ -284,6 +302,7 @@ let statusCheckedAt = 0,
   connected = false,
   polling = false,
   refreshAfterPoll = false,
+  openingPrinterLogin = false,
   endingDesk = "",
   captureChoice = "latest",
   selectedSpot = "",
@@ -334,7 +353,9 @@ function setAlert(message) {
   $("alerts").textContent = key ? t(key) : message || "";
   show("alerts", Boolean(message));
 }
-function notice(message) {
+function notice(message, translationKey) {
+  if (translationKey) $("notice").dataset.t = translationKey;
+  else delete $("notice").dataset.t;
   $("notice").textContent = message || "";
   show("notice", Boolean(message));
 }
@@ -398,6 +419,7 @@ async function api(path, payload, method = payload ? "POST" : "GET") {
   return data;
 }
 function useRun(id) {
+  show("cycle-speed-prompt", false);
   current = id || "";
   save("run", current);
   const url = new URL(window.location.href);
@@ -547,7 +569,7 @@ function renderSidebar() {
   $("end-instruments").disabled = !connected || !openDesk() || Boolean(endingDesk) || writing;
   $("open-instruments").disabled = !connected || Boolean(endingDesk) || writing;
   $("open-instruments").textContent = t(connected && reserved ? "reopenDesk" : "instrumentControls");
-  for (const id of ["make-plan", "four-pump-cycle", "capture-pair", "rehearsal", "home-preview", "detect-glass", "detect-drops", "fixture"]) {
+  for (const id of ["make-plan", "four-pump-cycle", "cycle-speed-preview", "capture-pair", "rehearsal", "home-preview", "detect-glass", "detect-drops", "fixture"]) {
     $(id).disabled = reserved || !connected || writing;
   }
   const history = $("history");
@@ -559,6 +581,11 @@ function renderSidebar() {
     row?.querySelector(focused.classList.contains("delete-chat") ? ".delete-chat" : "[aria-current]")?.focus({preventScroll:true});
   }
   const mode = lab?.mode || selected?.mode;
+  show("printer-login", connected && mode === "hardware" && lab?.printer?.windows_login === true);
+  $("printer-login").disabled = openingPrinterLogin;
+  if (connected && lab?.printer?.connected && $("notice").dataset.t === "printerLoginPending") {
+    notice(t("printerLoginConnected"), "printerLoginConnected");
+  }
   show("desk-scene-label", connected && !reserved && mode === "simulation");
   show("offline-tools", connected && mode === "simulation");
   $("mode").textContent = !connected ? t(lab ? "offline" : "loading") : human(mode || "unknown");
@@ -577,17 +604,37 @@ function renderSidebar() {
           ? [value.connected, value.available, value.ready].find((flag) => typeof flag === "boolean")
           : undefined;
     let state = typeof value === "string" ? value : "unknown";
+    const telemetry = key === "printer" && value?.telemetry?.available ? value.telemetry : null;
     if (!connected) state = lab ? "offline" : "loading";
+    else if (telemetry) state = "telemetryOnly";
+    else if (key === "camera" && value?.registered_capture_available === false && value.available?.length) state = "camerasDetected";
+    else if (key === "raman" && value?.connected && !value.acquisition_available) state = "spectrometerDetected";
     else if (ok === false) state = "unavailable";
     else if (key === "pump" && reserved) state = "pumpDesk";
     else if (ok === true) state = mode === "simulation" ? "simulated" : "available";
     const row = el("div", undefined, "device"),
       name = el("span");
     name.append(el("i", undefined, "dot"), document.createTextNode(t(key)));
-    row.dataset.ok = String(connected && ok === true && state !== "pumpDesk");
+    row.dataset.ok = String(connected && (ok === true || Boolean(telemetry)) && state !== "pumpDesk");
     if (state === "pumpDesk") row.dataset.reserved = "true";
     row.append(name, el("span", human(state)));
     if (value?.reason || value?.error) row.title = value.reason || value.error;
+    if (connected && telemetry) {
+      const link = el("a", telemetry.pose.join(", ") + " mm");
+      link.href = telemetry.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      row.lastElementChild.append(document.createElement("br"), link);
+    }
+    if (connected && key === "raman" && value?.devices?.length) {
+      row.lastElementChild.append(document.createElement("br"), document.createTextNode(
+        value.devices.map(device => device.serial).join(", ")
+      ));
+    }
+    if (connected && key === "camera" && value?.registered_capture_available === false && value.available?.length) {
+      const names = value.available.map(camera => camera.name).join(", ");
+      row.lastElementChild.append(document.createElement("br"), document.createTextNode(names));
+    }
     if (connected && key === "pump" && ok !== false && Array.isArray(value?.channels) && value.channels.length) {
       const info = entryDetails(
         t("channels") + " " + value.channels.join(", "),
@@ -607,6 +654,15 @@ function renderSidebar() {
   }
   $("devices").replaceChildren(...rows);
 }
+const isCycle = plan => ["four_pump_cycle", "custom_cycle"].includes(plan?.purpose);
+
+function cycleStepTitle(step, lastStep) {
+  if (step.action === "pump") return t("cyclePump").replace("{n}", step.channel);
+  if (step.action === "move") return t(step.tool === "raman" ? "cycleRaman" : "cycleNozzle");
+  if (step.action === "home") return t(lastStep ? "cycleReturn" : "cycleHome");
+  return t("registeredPair");
+}
+
 function renderPlan(run) {
   const plan = run.plan;
   show("plan-block", Boolean(plan));
@@ -618,6 +674,7 @@ function renderPlan(run) {
   const opened = Boolean($("plan").firstElementChild?.open);
   const content = fields(Object.fromEntries(important.filter((k) => k in plan).map((k) => [k, plan[k]])));
   const nodes = [content];
+  if (isCycle(plan) && plan.speeds) nodes.push(fields(plan.speeds));
   if (manual) {
     if (["raman_absolute", "pump_absolute"].includes(plan.motion?.frame)) {
       const {x, y, z} = plan.motion.axes;
@@ -637,16 +694,26 @@ function renderPlan(run) {
     );
     nodes.push(pulse);
   }
+  const custom = plan.purpose === "custom_cycle";
+  const sections = custom ? plan.steps.map((step, i) => {
+    const section = el("section");
+    section.append(el("h3", (i + 1) + ". " + cycleStepTitle(step, i === plan.steps.length - 1)));
+    return section;
+  }) : [];
+  nodes.push(...sections);
   for (const route of plan.routes || []) {
     const box = el("div", undefined, "motion-leg");
     const dose = route.dose_after_arrival;
     let title = manual ? t("printerCoordinates") : human(route.leg || "path");
-    if (plan.purpose === "four_pump_cycle") {
+    if (custom) {
+      title = t(route.action === "lift" ? "cycleLift" : "printerCoordinates");
+    } else if (plan.purpose === "four_pump_cycle") {
       if (dose) title = t("channel") + " " + dose.channel;
       if (route.leg.startsWith("lift_")) title = t("cycleLift");
     }
-    box.append(el("h3", title));
+    if (!custom) box.append(el("h3", title));
     if (route.tool_target) box.append(el("p", t("cycleTool") + " · " + formatPose(route.tool_target)));
+    if (custom) box.append(el("h4", title));
 
     const line = el("ol", undefined, "path-list");
     if (Array.isArray(route.start)) line.append(el("li", formatPose(route.start) + " · " + t("start")));
@@ -655,10 +722,18 @@ function renderPlan(run) {
       const end = manual && i === route.waypoints.length - 1 ? " · " + t("end") : "";
       line.append(el("li", formatPose(pos) + end + (numeric(speed) ? " · " + speed + " mm/s" : "")));
     }
-    if (!route.waypoints?.length && !Array.isArray(route.start)) line.append(Array.isArray(route.end) ? el("li", formatPose(route.end)) : spec(route));
+    if (!route.waypoints?.length && !Array.isArray(route.start)) {
+      if (Array.isArray(route.end)) line.append(el("li", formatPose(route.end)));
+      else if (custom) {
+        if (route.printer_xy) line.append(el("li", formatPose(route.printer_xy)));
+        line.append(el("li", t("cyclePathUnknown")));
+      } else line.append(spec(route));
+    }
     box.append(line);
     if (dose) box.append(el("p", t("cycleDose") + " " + dose.channel + " · " + dose.power_pct + "% · " + dose.seconds + " s", "dose"));
-    nodes.push(box);
+    if (route.capture_after_arrival) box.append(el("p", t("cycleCapture")));
+    if (custom) sections[route.step_index].append(box);
+    else nodes.push(box);
   }
   const extraKeys = [
     "objective",
@@ -669,7 +744,7 @@ function renderPlan(run) {
     "calibration_revision",
   ];
   if (plan.purpose === "manual_pump") nodes.push(el("p", t("checkOutlet")));
-  else if (!manual && plan.purpose !== "four_pump_cycle") {
+  else if (!manual && !isCycle(plan)) {
     const details = entryDetails(
       t("settings"),
       fields(Object.fromEntries(extraKeys.filter((k) => k in plan).map((k) => [k, plan[k]]))),
@@ -685,13 +760,13 @@ function renderPlan(run) {
     $("plan").replaceChildren(summary);
   } else $("plan").replaceChildren(...nodes);
   show("approve", run.status === "awaiting_approval");
-  $("approve").textContent = plan.purpose === "four_pump_cycle" ? t("cycleApprove") : manual ? t("approveMove") : plan.purpose === "manual_pump" ? t("approvePump") : t("approve") + " " + run.revision;
+  $("approve").textContent = isCycle(plan) ? t("cycleApprove") : manual ? t("approveMove") : plan.purpose === "manual_pump" ? t("approvePump") : t("approve") + " " + run.revision;
 }
 function updateApprovalControls() {
   const manual = selected?.plan?.purpose === "manual_move" && selected.status === "awaiting_approval";
   const hardware = manual && selected.mode === "hardware";
   const enabled = lab?.printer?.motion_enabled;
-  const cycle = selected?.plan?.purpose === "four_pump_cycle" && selected.status === "awaiting_approval";
+  const cycle = isCycle(selected?.plan) && selected.status === "awaiting_approval";
   const reasons = cycle ? [...selected.plan.blockers] : [];
   if (hardware) {
     if (selected.plan.preview_blocker === "bed_mesh_active") reasons.push("bedMeshPreview");
@@ -716,7 +791,7 @@ function formatPose(p) {
   return (
     ["X", "Y", "Z"]
       .slice(0, p.length)
-      .map((axis, i) => axis + " " + (numeric(p[i]) ? Number(p[i].toFixed(3)) : p[i]))
+      .map((axis, i) => axis + " " + (numeric(p[i]) ? Number(p[i].toFixed(3)) : p[i] ?? t("unknown")))
       .join("  ") + " mm"
   );
 }
@@ -1115,6 +1190,11 @@ async function perform(action, extra = {}) {
       ...(["approve", "prepare_motion"].includes(action) ? { revision: rev } : {}),
       ...extra,
     });
+    if (data.speeds_required) {
+      notice("");
+      openCycleSpeedPrompt();
+      return;
+    }
     if (data.instrument_path) {
       save("run", data.run_id);
       localStorage.setItem("labLanguage", lang);
@@ -1169,6 +1249,22 @@ for (const [button, example] of [["example", "example"], ["move-example", "moveE
   });
 }
 $("refresh-motion").addEventListener("click", (event) => perform(event.currentTarget.dataset.action));
+$("printer-login").addEventListener("click", async () => {
+  if (openingPrinterLogin || !connected || lab?.mode !== "hardware" || !lab.printer?.windows_login) return;
+  openingPrinterLogin = true;
+  $("printer-login").disabled = true;
+  setAlert("");
+  try {
+    await api("/api/printer/login", null, "POST");
+    notice(t("printerLoginPending"), "printerLoginPending");
+  } catch (error) {
+    setAlert(error.message);
+  } finally {
+    openingPrinterLogin = false;
+    renderSidebar();
+    void refresh(true);
+  }
+});
 for (const [id, action] of [["detect-glass", "detect_glass"], ["detect-drops", "detect_drops"]]) {
   $(id).addEventListener("click", () => {
     const rows = selected?.observations || [];
@@ -1217,7 +1313,32 @@ $("pump-form").addEventListener("submit", (event) => {
     seconds: Number($("pump-seconds").value)});
 });
 $("capture-pair").addEventListener("click", () => perform("capture_pair"));
-$("four-pump-cycle").addEventListener("click", () => perform("four_pump_cycle"));
+function openCycleSpeedPrompt() {
+  $("cycle-speed-form").reset();
+  for (const input of $("cycle-speed-form").querySelectorAll("input")) input.setCustomValidity("");
+  show("cycle-speed-prompt", true);
+  $("cycle-xy-speed").focus();
+}
+$("four-pump-cycle").addEventListener("click", openCycleSpeedPrompt);
+$("cycle-speed-cancel").addEventListener("click", () => {
+  show("cycle-speed-prompt", false);
+  (current ? $("chat") : $("four-pump-cycle")).focus();
+});
+$("cycle-speed-form").addEventListener("input", e => e.target.setCustomValidity(""));
+$("cycle-speed-form").addEventListener("submit", e => {
+  e.preventDefault();
+  for (const input of e.currentTarget.querySelectorAll("input")) {
+    if (!(input.valueAsNumber > 0)) {
+      input.setCustomValidity(t("positiveSpeed"));
+      input.reportValidity();
+      return;
+    }
+  }
+  void perform("four_pump_cycle", {speeds: {
+    xy_mm_s: $("cycle-xy-speed").valueAsNumber,
+    z_mm_s: $("cycle-z-speed").valueAsNumber,
+  }});
+});
 $("rehearsal").addEventListener("click", () => perform("rehearsal"));
 $("fixture").addEventListener("click", () => perform("spectral_fixture"));
 $("off").addEventListener("click", () => perform("all_off"));

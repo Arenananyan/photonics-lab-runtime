@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -23,6 +24,8 @@ from .vision_vendor.registration import (
     calibration_revision as bed_revision,
 )
 from .vision_vendor.slide_drops import detect_drops, ellipse_kernel
+from .hardware.windows_cameras import list_cameras as windows_cameras
+from .hardware.windows_cameras import assigned_pair_present, capture_external_pair
 
 VENDOR = Path(__file__).with_name("vision_vendor")
 _COMPILER_LOCK = threading.Lock()
@@ -303,11 +306,14 @@ def simulation_frames(kind, index, scenario, target):
             contours, _ = cv2.findContours(
                 mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
-            area = cv2.contourArea(contours[0]) / abs(
-                np.linalg.det(np.asarray(projection)[:2, :2])
-            )
-            areas.append(round(float(area), 2))
+            if contours:
+                area = cv2.contourArea(contours[0]) / abs(np.linalg.det(np.asarray(projection)[:2, :2]))
+                areas.append(round(float(area), 2))
+            else:
+                pixels[-1] = None
+                areas.append(None)
             if glare and i == 1:
+                pixels[-1] = areas[-1] = None
                 cv2.rectangle(
                     image,
                     (int(cu) - 43, int(cv) - 28),
@@ -326,18 +332,21 @@ def simulation_frames(kind, index, scenario, target):
         )
         frames.append(image)
     drops = []
-    if kind != "reference":
+    uncertain = False
+    if kind != "reference" and any(pixel is not None for pixel in pixels):
+        uncertain = any(pixel is None for pixel in pixels)
+        reason = "One-camera glare obscures the drop." if glare else "Drop is outside one camera's view."
         drops.append(
             {
                 "id": 1,
-                "status": "review" if glare else "matched",
+                "status": "review" if uncertain else "matched",
                 "color": "clear",
-                "pixels": [pixels[0], None] if glare else pixels,
-                "center_xy": None if glare else center,
-                "bed_xy_mm": None if glare else center,
-                "area_mm2": None if glare else sum(areas) / 2,
-                "view_areas_mm2": [areas[0], None] if glare else areas,
-                "uncertainty": "One-camera glare obscures the drop." if glare else None,
+                "pixels": pixels,
+                "center_xy": None if uncertain else center,
+                "bed_xy_mm": None if uncertain else center,
+                "area_mm2": None if uncertain else sum(areas) / 2,
+                "view_areas_mm2": areas,
+                "uncertainty": reason if uncertain else None,
             }
         )
     return frames, {
@@ -351,8 +360,8 @@ def simulation_frames(kind, index, scenario, target):
         "camera_order": [0, 1],
         "target_pixels": [project(m, [target])[0].tolist() for m in SIM_PROJECTIONS],
         "drops": drops,
-        "quality": "uncertain" if glare and drops else "ok",
-        "center_quality": "uncertain" if glare and drops else "ok",
+        "quality": "uncertain" if uncertain else "ok",
+        "center_quality": "uncertain" if uncertain else "ok",
     }
 
 
@@ -390,6 +399,8 @@ class Camera:
         self.data_dir = Path(data_dir)
         self.pose_reader = pose_reader
         self.lock = threading.Lock()
+        self._inventory_until = 0.0
+        self._inventory = {}
 
     def status(self):
         if self.mode == "simulation":
@@ -397,8 +408,22 @@ class Camera:
                 "connected": True,
                 "mode": "simulation",
                 "camera_ids": ["sim-left", "sim-right"],
+                "raw_capture_available": True,
             }
         ids = camera_ids()
+        if platform.system() == "Windows":
+            with self.lock:
+                if time.monotonic() >= self._inventory_until:
+                    try:
+                        self._inventory = {"available": windows_cameras()}
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        self._inventory = {"available": [], "error": str(error)}
+                    self._inventory_until = time.monotonic() + 5.0
+                return {
+                    "connected": False, "mode": "hardware", "camera_ids": ids,
+                    "raw_capture_available": assigned_pair_present(self._inventory["available"], ids),
+                    "registered_capture_available": False, **self._inventory,
+                }
         try:
             available = self._native(["list"], 10)
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
@@ -409,8 +434,9 @@ class Camera:
                 "error": str(error),
             }
         seen = {c["id"] for c in available}
+        present = len(set(ids)) == 2 and all(x in seen for x in ids)
         return {
-            "connected": len(set(ids)) == 2 and all(x in seen for x in ids),
+            "connected": present, "raw_capture_available": present,
             "mode": "hardware",
             "camera_ids": ids,
             "available": available,
@@ -443,6 +469,60 @@ class Camera:
         with self.lock:
             return self._capture(args)
 
+    def capture_raw_pair(self, args):
+        """Archive two freshly acquired images without reading or moving the printer."""
+        run_id = args.get("run_id")
+        if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", run_id):
+            raise ValueError("Invalid run ID.")
+        with self.lock:
+            capture_id = uuid.uuid4().hex
+            parent = self.data_dir / "runs" / run_id / "captures"
+            parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=parent) as staging:
+                directory = Path(staging) / "pair"
+                directory.mkdir()
+                ids = camera_ids()
+                started = time.time()
+                suffix = "png"
+                if self.mode == "simulation":
+                    ids = ["sim-left", "sim-right"]
+                    frames, _ = simulation_frames("observation", 0, "mixed", [120, 100])
+                    for i, frame in enumerate(frames, 1):
+                        if not cv2.imwrite(str(directory / f"camera-{i}.png"), frame):
+                            raise OSError("Could not save simulated frame.")
+                    meta = {"frame_times": [started, started]}
+                elif self.mode == "hardware" and platform.system() == "Windows":
+                    suffix = "jpg"
+                    meta = capture_external_pair(ids, directory)
+                elif self.mode == "hardware" and platform.system() == "Darwin":
+                    if not all(ids) or ids[0] == ids[1]:
+                        raise ValueError("Select two distinct camera IDs.")
+                    meta = self._native(["capture", *ids, str(directory)], 35)
+                else:
+                    raise ValueError("Raw capture requires simulation, Windows, or macOS.")
+                times = meta.get("frame_times")
+                if (not finite_vector(times, 2) or abs(times[0] - times[1]) > 0.101
+                        or min(times) < started - 0.05 or max(times) > time.time() + 0.05):
+                    raise ValueError("Fresh stereo timing could not be confirmed.")
+                names = [f"camera-{i}.{suffix}" for i in (1, 2)]
+                if self.mode == "hardware":
+                    for name in names:
+                        frame = cv2.imread(str(directory / name))
+                        if frame is None or frame.shape != (1080, 1920, 3):
+                            raise ValueError("Expected two full-resolution camera images.")
+                final = parent / capture_id
+                record = {
+                    "mode": self.mode, "kind": "raw_pair", "capture_id": capture_id, "camera_ids": ids,
+                    "frame_times": times, "captured_at": max(times), "stereo_skew_s": abs(times[0] - times[1]),
+                    "registered": False, "registration_status": "not_checked",
+                    "images": [(final / name).relative_to(self.data_dir).as_posix() for name in names],
+                }
+                if "system_relative_ticks_100ns" in meta:
+                    record["system_relative_ticks_100ns"] = meta["system_relative_ticks_100ns"]
+                (directory / "evidence.json").write_text(json.dumps(record, allow_nan=False))
+                directory.replace(final)
+                return record
+
     def _capture(self, args):
         run = args["run_id"]
         if not isinstance(run, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", run):
@@ -455,6 +535,8 @@ class Camera:
             record = json.loads((directory / "evidence.json").read_text())
             if record["mode"] != self.mode or record["capture_id"] != capture:
                 raise ValueError("Capture identity changed.")
+            if record.get("kind") == "raw_pair":
+                raise ValueError("Scientific analysis requires a registered capture from the checked printer pose.")
             if self.mode == "hardware":
                 if record["calibration_revision"] != calibration_revision():
                     raise ValueError("Calibration changed. Take a fresh pair.")

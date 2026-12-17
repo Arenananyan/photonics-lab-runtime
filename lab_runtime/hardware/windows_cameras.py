@@ -1,0 +1,71 @@
+"""Inventory Windows cameras and read the assigned external lab pair."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from xml.etree import ElementTree
+
+
+def list_cameras():
+    pnputil = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "pnputil.exe"
+    cameras = []
+    for device_class in ("Camera", "Image"):
+        result = subprocess.run(
+            [str(pnputil), "/enum-devices", "/connected", "/class", device_class,
+             "/properties", "/format", "xml"],
+            capture_output=True, timeout=5, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        # PnPUtil can emit the ANSI code page under a hidden service even
+        # when its XML declaration says UTF-8.
+        try:
+            document = result.stdout.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            document = result.stdout.decode("mbcs")
+        try:
+            devices = ElementTree.fromstring(document)
+        except ElementTree.ParseError as error:
+            raise ValueError("Windows PnPUtil could not provide the camera inventory as XML.") from error
+        for device in devices.findall("Device"):
+            identity = device.attrib["InstanceId"]
+            properties = {
+                prop.get("Key"): prop.findtext("Value", "")
+                for prop in device.findall("Properties/Property")
+            }
+            # Older UVC cameras can use the Image class, which also includes scanners.
+            if device_class == "Image" and properties.get("DEVPKEY_Device_Service", "").lower() != "usbvideo":
+                continue
+            name = device.findtext("DeviceDescription") or identity
+            kind = "unknown"
+            removal_policy = int(properties.get("DEVPKEY_Device_RemovalPolicy") or "0", 0)
+            if any(part in name.casefold() for part in ("integrated", "built-in", "built in")):
+                kind = "integrated"
+            elif identity.upper().startswith("USB\\") and removal_policy in (2, 3):
+                kind = "external"
+            cameras.append({"id": identity, "name": name, "kind": kind, "status": device.findtext("Status", "")})
+    return cameras
+
+
+def assigned_pair_present(cameras, ids):
+    if len(ids) != 2 or ids[0].casefold() == ids[1].casefold():
+        return False
+    available = {camera["id"].casefold() for camera in cameras
+                 if camera["kind"] == "external" and camera["name"] == "A4tech FHD 1080P PC Camera"
+                 and camera["id"].upper().startswith("USB\\VID_09DA&PID_2695&MI_00\\")}
+    return all(identity.casefold() in available for identity in ids)
+
+
+def capture_external_pair(ids, directory):
+    if not assigned_pair_present(list_cameras(), ids):
+        raise ValueError("Select the two connected external A4tech PnP IDs in LAB_CAMERA_1 and LAB_CAMERA_2.")
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    helper = Path(__file__).with_name("windows_capture_pair.ps1")
+    result = subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(helper), "-FirstId", ids[0], "-SecondId", ids[1], "-Directory", str(directory.resolve())],
+        capture_output=True, timeout=35, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors="replace")[:1000] or "The external pair could not be read.")
+    return json.loads(result.stdout)
