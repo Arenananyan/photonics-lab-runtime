@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fdfefd">
+  <title>Lab Agents · PhotonicsAI</title>
+  <link rel="icon" href="assets/photonicsai-logo.png">
+  <link rel="stylesheet" href="style.css?v=slide-desk-pumps">
+  <script>
+    try { document.documentElement.dataset.theme = localStorage.getItem("labTheme") === "dark" ? "dark" : "light"; } catch {}
+  </script>
+  <link rel="stylesheet" href="stereo.css?v=slide-desk">
+  <script src="app.js?v=chat-v2" defer></script>
+  <script src="chat-history.js" defer></script>
+  <script src="command-history.js" defer></script>
+  <script src="stereo.js?v=slide-desk" defer></script>
+  <script src="drop-workspace.js" defer></script>
+  <script src="slide-assistant.js" defer></script>
+  <script src="glass-pump.js" defer></script>
+  <script src="pump-reach.js" defer></script>
+  <script src="dry-run.js?v=tool-reach-pwm" defer></script>
+  <script src="capture-pair.js" defer></script>
+  <script src="water-drop.js" defer></script>
+  <script src="experiment.js?v=slide-desk-pumps" defer></script>
+</head>
+<body>
+  <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <!-- White lettering and a neon-green mark for dark mode. -->
+      <filter id="photonics-logo-dark" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 -4 0 0 1" result="lettering"/>
+        <feComposite in="lettering" in2="SourceGraphic" operator="in" result="white-lettering"/>
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 .439  0 0 0 0 1  0 0 0 0 .576  -6 6 0 0 0" result="laser-mark"/>
+        <feComposite in="laser-mark" in2="SourceGraphic" operator="in" result="green-mark"/>
+        <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="green-mark"/><feMergeNode in="white-lettering"/></feMerge>
+      </filter>
+      <!-- Replace only pale highlights; never add an opaque background or blur. -->
+      <filter id="photonics-mascot-dark" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 .40  0 0 0 0 .80  0 0 0 0 .58  4 4 4 0 -8" result="mint-highlights"/>
+        <feComposite in="mint-highlights" in2="SourceGraphic" operator="in" result="clipped-highlights"/>
+        <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="clipped-highlights"/></feMerge>
+      </filter>
+    </defs>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 17 17 7M7 7h10v10"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m6 10 6-6 6 6M12 4v16"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H4l1.5-4A8 8 0 1 1 20 11Z"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M3 12h18"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V4h6v2m-9 0 1 14h10l1-14M10 10v6m4-6v6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/></symbol>
+    <symbol id="i-optic" viewBox="0 0 32 32"><g fill="none" stroke="currentColor" stroke-width="1.4"><path d="M7 8v16M11.5 5v22M16 3v26M20.5 5v22M25 8v16"/><path d="M3 16h26" opacity=".5"/></g></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><path d="M20.2 15.5A8.5 8.5 0 0 1 8.5 3.8 8.5 8.5 0 1 0 20.2 15.5Z"/><path d="M16 3v3M14.5 4.5h3"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+  </svg>
+  <button id="drawer-backdrop" class="drawer-backdrop" type="button" aria-label="Close sidebar" hidden></button>
+  <aside id="sidebar" class="sidebar" aria-label="Workspace">
+    <a href="/" class="brand"><img src="assets/photonicsai-logo.png" alt="Photonics &amp; Artificial Intelligence Laboratories"></a>
+    <button id="close-sidebar" class="icon-button mobile-only drawer-close" type="button" aria-label="Close sidebar">
+      <svg aria-hidden="true"><use href="#i-close"></use></svg>
+    </button>
+    <button id="new-chat" class="button primary new-chat" type="button">
+      <svg aria-hidden="true"><use href="#i-plus"></use></svg><span data-label="New chat">New chat</span><kbd>⌘ K</kbd>
+    </button>
+    <div class="history-heading"><span data-label="Your workspace">Your workspace</span><span class="tiny-dot" aria-hidden="true"></span></div>
+    <nav id="history" class="history" aria-label="Previous conversations"></nav>
+    <p id="history-empty" class="history-empty" data-label="Your experiments will appear here.">Your experiments will appear here.</p>
+    <div class="sidebar-bottom">
+      <div id="run-settings" class="run-settings">
+        <div id="mode-setting">
+          <label for="experiment-mode" data-label="Run mode">Run mode</label>
+          <select id="experiment-mode">
+            <option value="simulation" data-label="Simulation">Simulation</option>
+            <option value="printer" data-label="Printer control" disabled>Printer control</option>
+            <option value="live" data-label="Live hardware" disabled>Live hardware</option>
+          </select>
+        </div>
+        <details id="pump-controls" hidden>
+          <summary data-label="Pump controls">Pump controls</summary>
+          <label for="pump-channel" data-label="Pump output">Pump output</label>
+          <select id="pump-channel">
+            <option value="1" data-label="Pump 1">Pump 1</option>
+            <option value="2" data-label="Pump 2">Pump 2</option>
+            <option value="3" data-label="Pump 3 · D11">Pump 3 · D11</option>
+            <option value="4" data-label="Pump 4 · D12">Pump 4 · D12</option>
+          </select>
+          <form id="pwm-run-form">
+            <label for="pwm-direction" data-label="Direction">Direction</label>
+            <select id="pwm-direction">
+              <option value="forward" data-label="Forward">Forward</option>
+              <option value="reverse" data-label="Reverse">Reverse</option>
+            </select>
+            <div class="pump-settings">
+              <label><span data-label="Power (%)">Power (%)</span>
+                <input type="number" id="pwm-power" min="1" max="100" step="1" value="50" required>
+              </label>
+              <label><span data-label="Duration (seconds)">Duration (seconds)</span>
+                <input type="number" id="pwm-seconds" min="0.001" max="4294967.295" step="0.001" aria-describedby="pwm-duration-help">
+                <small id="pwm-duration-help" data-label="Leave blank to run until off.">Leave blank to run until off.</small>
+              </label>
+            </div>
+            <label class="check-label"><input type="checkbox" id="pwm-until-off">
+              <span data-label="Run until off">Run until off</span>
+            </label>
+            <div class="actions">
+              <button type="submit" class="button primary" id="pwm-preview" data-label="Preview run">Preview run</button>
+            </div>
+          </form>
+          <button type="button" class="button secondary" id="manual-pump-off" data-label="Stop selected pump">Stop selected pump</button>
+          <details id="legacy-pump-controls">
+            <summary data-label="Fixed-power controls">Fixed-power controls</summary>
+            <label for="manual-pulse-seconds" data-label="Pulse duration (seconds)">Pulse duration (seconds)</label>
+            <input type="number" id="manual-pulse-seconds" min="0.1" max="2" step="0.001" value="0.5" required>
+            <div class="actions">
+              <button class="button secondary" type="button" id="manual-pulse-preview" data-label="Preview pulse">Preview pulse</button>
+              <button class="button secondary" type="button" id="manual-pump-on" data-label="Manual on">Manual on</button>
+              <button class="text-button" type="button" data-command="pump status" data-label="Read outputs">Read outputs</button>
+            </div>
+          </details>
+        </details>
+        <div id="simulation-controls">
+          <label for="simulation-layout" data-label="Vessel layout">Vessel layout</label>
+          <select id="simulation-layout">
+            <option value="short-left" data-label="Shorter vessel on the left">Shorter vessel on the left</option>
+            <option value="short-right" data-label="Shorter vessel on the right">Shorter vessel on the right</option>
+          </select>
+        </div>
+      </div>
+      <button id="open-cameras" class="text-button service-link" type="button" data-label="Camera ↗" hidden>Camera ↗</button>
+      <p id="workspace-notice" class="endpoint-note" role="alert" hidden></p>
+      <p id="experiment-engine" class="endpoint-note"></p>
+      <p id="pump-status" class="endpoint-note" role="status" hidden></p>
+      <p id="experiment-availability" class="endpoint-note" role="status" hidden></p>
+      <div class="lab-signature">
+        <span class="lab-monogram"><svg aria-hidden="true"><use href="#i-optic"></use></svg></span>
+        <div><strong>PhotonicsAI Lab</strong><small data-label="Yerevan State University">Yerevan State University</small></div>
+      </div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="open-sidebar" class="icon-button mobile-only" type="button" aria-label="Open workspace sidebar" aria-controls="sidebar" aria-expanded="false">
+          <svg aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+        <img class="mobile-brand mobile-only" src="assets/photonicsai-logo.png" alt="PhotonicsAI Lab">
+        <span class="app-name">Lab Agents <span class="app-version">RAMMAN LAB</span></span>
+      </div>
+      <div class="topbar-right">
+        <button id="return-runtime" class="text-button" type="button">Autonomous Lab ↗</button>
+        <button id="language-toggle" class="text-button" type="button" aria-label="Switch to Armenian">Հայերեն</button>
+        <button id="theme-toggle" class="icon-button theme-toggle" type="button" aria-label="Switch to dark mode" aria-pressed="false">
+          <svg aria-hidden="true"><use id="theme-icon" href="#i-theme"></use></svg>
+        </button>
+        <span class="mode"><span class="status-dot"></span><span id="mode-text" data-label="Synthetic simulation">Synthetic simulation</span></span>
+        <button id="stop-run" class="stop-run" type="button" aria-label="Stop simulation" disabled>
+          <svg aria-hidden="true"><use href="#i-stop"></use></svg><span data-label="Stop simulation">Stop simulation</span>
+        </button>
+        <button id="pump-off" class="stop-run" type="button" aria-label="All pumps off" hidden>
+          <svg aria-hidden="true"><use href="#i-stop"></use></svg><span data-label="All pumps off">All pumps off</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="main" class="main">
+      <section id="empty-state" class="empty-state" aria-labelledby="hero-title">
+        <div class="hero-optic" aria-hidden="true">
+          <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="43"/><circle cx="50" cy="50" r="32"/><path d="M30 30v40M40 22v56M50 16v68M60 22v56M70 30v40" class="optic-lines"/><path d="M5 50h90" class="optic-axis"/></svg>
+          <span class="optic-star"></span>
+        </div>
+        <p class="overline" data-label="PHOTONICSAI LAB · YEREVAN STATE UNIVERSITY">PHOTONICSAI LAB · YEREVAN STATE UNIVERSITY</p>
+        <h1 id="hero-title"><span data-label="Find the">Find the</span> <em data-label="shorter vessel.">shorter vessel.</em></h1>
+        <p class="hero-description" data-label="Measure two vessels and approve a single simulated water pulse.">Measure two vessels and approve a single simulated water pulse.</p>
+        <button id="inspect-slide" class="button secondary" type="button" data-label="Inspect a glass slide" hidden>Inspect a glass slide</button>
+        <div id="simulated-starters" class="starter-grid">
+          <button id="start-demo" class="starter" type="button" data-start-layout="short-left">
+            <svg class="starter-icon" aria-hidden="true"><use href="#i-scan"></use></svg>
+            <strong data-label="Run left layout">Run left layout</strong><span data-label="Shorter vessel on the left">Shorter vessel on the left</span>
+            <svg class="starter-arrow" aria-hidden="true"><use href="#i-arrow"></use></svg>
+          </button>
+          <button class="starter" type="button" data-start-layout="short-right">
+            <svg class="starter-icon" aria-hidden="true"><use href="#i-scan"></use></svg>
+            <strong data-label="Run right layout">Run right layout</strong><span data-label="Shorter vessel on the right">Shorter vessel on the right</span>
+            <svg class="starter-arrow" aria-hidden="true"><use href="#i-arrow"></use></svg>
+          </button>
+          <button class="starter" type="button" data-command="status">
+            <svg class="starter-icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+            <strong data-label="Experiment status">Experiment status</strong><span data-label="Check the current run">Check the current run</span>
+            <svg class="starter-arrow" aria-hidden="true"><use href="#i-arrow"></use></svg>
+          </button>
+        </div>
+        <p class="hero-note"><span class="tiny-dot"></span><span data-label="Scientist, manager and experimenter">Scientist, manager and experimenter</span></p>
+      </section>
+
+      <section id="live-controls" class="live-controls card" aria-labelledby="live-controls-title" hidden>
+        <h2 id="live-controls-title" class="card-heading" data-label="Live hardware setup">Live hardware setup</h2>
+        <div class="card-body">
+          <label id="live-check" class="check-label">
+            <input id="live-confirmed" type="checkbox">
+            <span data-label="I checked camera order, placed the water-test cylinder, and cleared the lift and travel path.">I checked camera order, placed the water-test cylinder, and cleared the lift and travel path.</span>
+          </label>
+          <button id="start-live" class="button primary" type="button" data-label="Start live demo">Start live demo</button>
+        </div>
+      </section>
+
+      <details id="camera-panel" class="camera-desk card" hidden>
+        <summary class="card-heading"><svg aria-hidden="true"><use href="#i-eye"></use></svg><span data-label="Camera setup">Camera setup</span></summary>
+        <div class="card-body">
+          <section class="toolbar" aria-label="Camera controls">
+<button id="connect" class="primary" data-label="Connect cameras">Connect cameras</button>
+<button id="refresh" data-label="Refresh devices">Refresh devices</button>
+<button id="stop" disabled data-label="Stop cameras">Stop cameras</button>
+<label for="camera-resolution" data-label="Camera resolution">Camera resolution</label>
+<select id="camera-resolution">
+  <option value="preview" data-label="Full HD · 1920 × 1080 per camera">Full HD · 1920 × 1080 per camera</option>
+  <option value="calibrated" data-label="Calibrated pair · 1024 × 576">Calibrated pair · 1024 × 576</option>
+</select>
+<div class="exposure">
+  <label for="exposure" data-label="Digital exposure · both cameras">Digital exposure · both cameras</label>
+  <input id="exposure" type="range" min="25" max="200" step="1" value="100">
+  <output id="exposure-info" for="exposure">100%</output>
+</div>
+<p id="status" role="status" aria-live="polite" data-label="Connect to allow camera access, then choose two different devices.">Connect to allow camera access, then choose two different devices.</p>
+</section>
+<section class="views" aria-label="Live cameras">
+<article><div class="heading"><h2 data-label="01 / Left view">01 / Left view</h2><span id="left-info" data-label="Offline">Offline</span></div>
+<label for="left-device" data-label="Camera">Camera</label><select id="left-device" disabled><option value="" data-label="Connect to find cameras">Connect to find cameras</option></select>
+<div class="viewport"><video id="left-video" autoplay muted playsinline aria-label="Left webcam preview"></video><canvas id="left-display" class="digital-display" aria-hidden="true" hidden></canvas><p id="left-empty" data-label="Waiting for left camera">Waiting for left camera</p></div></article>
+<article><div class="heading"><h2 data-label="02 / Right view">02 / Right view</h2><span id="right-info" data-label="Offline">Offline</span></div>
+<label for="right-device" data-label="Camera">Camera</label><select id="right-device" disabled><option value="" data-label="Connect to find cameras">Connect to find cameras</option></select>
+<div class="viewport"><video id="right-video" autoplay muted playsinline aria-label="Right webcam preview"></video><canvas id="right-display" class="digital-display" aria-hidden="true" hidden></canvas><p id="right-empty" data-label="Waiting for right camera">Waiting for right camera</p></div></article>
+</section>
+<section class="capture-bar"><div><h2 data-label="Capture a pair">Capture a pair</h2><p data-label="Save both current frames together or as individual PNGs.">Save both current frames together or as individual PNGs.</p><small data-label="Browser captures are approximate in time. Hardware synchronization requires camera support.">Browser captures are approximate in time. Hardware synchronization requires camera support.</small></div><button id="capture" class="primary" disabled data-label="Capture pair ↗">Capture pair ↗</button></section>
+<label class="check-label"><input type="checkbox" id="stereo-order"><span data-label="I verified the calibration order. The probe is on the right in the first view and on the left in the second.">I verified the calibration order. The probe is on the right in the first view and on the left in the second.</span></label>
+        </div>
+      </details>
+
+      <div id="slide-layout">
+        <section id="slide-workspace" hidden>
+          <div id="slide-inspection-results">
+            <div class="slide-inspection-heading"></div>
+            <div id="pump-reach-controls" hidden>
+              <label class="check-label"><input id="pump-reach-toggle" type="checkbox">
+                <span data-label="Show pump reach">Show pump reach</span></label>
+              <label for="pump-reach-channel" data-label="Pump head">Pump head</label>
+              <select id="pump-reach-channel">
+                <option value="1" data-label="Pump 1">Pump 1</option>
+                <option value="2" data-label="Pump 2">Pump 2</option>
+                <option value="3" data-label="Pump 3">Pump 3</option>
+                <option value="4" data-label="Pump 4">Pump 4</option>
+              </select>
+              <p id="pump-reach-status" role="status" hidden></p>
+            </div>
+            <div class="slide-inspection-body"></div>
+          </div>
+          <form id="glass-pump-form" hidden>
+            <fieldset>
+              <legend data-label="Position pump head over glass">Position pump head over glass</legend>
+              <label for="glass-pump-channel" data-label="Pump head">Pump head</label>
+              <select id="glass-pump-channel">
+                <option value="1" data-label="Pump 1">Pump 1</option>
+                <option value="2" data-label="Pump 2">Pump 2</option>
+                <option value="3" data-label="Pump 3">Pump 3</option>
+                <option value="4" data-label="Pump 4">Pump 4</option>
+              </select>
+              <p id="glass-pump-target" tabindex="-1"></p>
+              <button type="button" class="button primary" id="glass-pump-refresh" data-label="Refresh capture and detect glass" hidden>Refresh capture and detect glass</button>
+              <label class="check-label"><input type="checkbox" id="glass-pump-clearance" required>
+                <span data-label="I verified the slide position and clearance for this outlet, tubing and travel path.">I verified the slide position and clearance for this outlet, tubing and travel path.</span></label>
+              <button type="submit" class="button primary" id="glass-pump-preview" data-label="Move pump to glass">Move pump to glass</button>
+              <small data-label="Review the path, then approve the move.">Review the path, then approve the move.</small>
+              <p data-label="With the toolhead stationary, enter outlet position minus stock nozzle position in printer X/Y.">With the toolhead stationary, enter outlet position minus stock nozzle position in printer X/Y.</p>
+              <div class="glass-pump-fields">
+                <label><span data-label="Outlet shift X (mm)">Outlet shift X (mm)</span>
+                  <input id="glass-pump-shift-x" type="number" step="any" required></label>
+                <label><span data-label="Outlet shift Y (mm)">Outlet shift Y (mm)</span>
+                  <input id="glass-pump-shift-y" type="number" step="any" required></label>
+                <label><span data-label="Verified printer Z (mm)">Verified printer Z (mm)</span>
+                  <input id="glass-pump-z" type="number" step="any" aria-describedby="glass-pump-z-help"></label>
+              </div>
+              <small id="glass-pump-z-help" data-label="Leave Z blank to keep the capture height.">Leave Z blank to keep the capture height.</small>
+              <button type="button" class="text-button" id="glass-pump-reset" data-label="Reset to measured">Reset to measured</button>
+              <button type="button" class="text-button" id="glass-pump-use-saved" data-label="Use saved shift" hidden>Use saved shift</button>
+            </fieldset>
+          </form>
+        </section>
+        <div class="slide-chat-column">
+          <header id="slide-chat-header" hidden><h2 data-label="Photonics assistant">Photonics assistant</h2><small id="pump-connection"></small><button type="button" id="printer-connection" class="text-button"></button></header>
+      <section id="conversation" class="conversation" aria-label="Experiment conversation" hidden>
+        <div id="chat-log" role="log" aria-label="Conversation"></div>
+      </section>
+      <section id="printer-controls" class="live-controls card" aria-labelledby="printer-controls-title" hidden>
+        <h2 id="printer-controls-title" class="card-heading" data-label="Other printer tools">Other printer tools</h2>
+        <div class="card-body">
+          <button class="button primary" type="button" data-command="start cylinder dry run" data-label="Cylinder dry run · pump off">Cylinder dry run · pump off</button>
+          <button class="button secondary" type="button" data-command="start cylinder pump run" data-label="Cylinder run · pump pulse">Cylinder run · pump pulse</button>
+          <button class="button secondary" type="button" data-command="start raman positioning" data-label="Position Raman probe">Position Raman probe</button>
+          <button class="button secondary" type="button" data-command="run cylinder loop" data-label="Original-bed cylinder loop · Pump 1">Original-bed cylinder loop · Pump 1</button>
+          <button class="button secondary" type="button" data-command="status" data-label="Check status">Check status</button>
+          <button class="button secondary" type="button" data-command="pump firmware" data-label="Read pump firmware">Read pump firmware</button>
+        </div>
+      </section>
+
+        </div>
+      </div>
+    </main>
+
+    <div class="composer-dock">
+      <div class="composer-stack">
+        <div id="composer-actions" hidden>
+          <label id="travel-speed-setting" for="travel-speed" hidden>
+            <span data-label="Travel speed (mm/s)">Travel speed (mm/s)</span>
+            <input id="travel-speed" type="number" inputmode="decimal" min="0.1" max="60" step="any" value="30" required>
+          </label>
+          <button type="button" data-slide-command="capture pair"><svg aria-hidden="true"><use href="#i-scan"></use></svg><span data-label="Capture pair">Capture pair</span></button>
+          <button type="button" data-slide-command="detect glass"><svg aria-hidden="true"><use href="#i-eye"></use></svg><span data-label="Detect glass">Detect glass</span></button>
+          <button id="slide-move-pump" type="button" class="next-action" hidden><svg aria-hidden="true"><use href="#i-arrow"></use></svg><span data-label="Move pump to glass">Move pump to glass</span></button>
+          <button id="dispense-water-drop" type="button" aria-controls="water-drop-form" aria-expanded="false" hidden><span data-label="Dispense water drop">Dispense water drop</span></button>
+          <button type="button" data-slide-command="detect drops"><svg aria-hidden="true"><use href="#i-optic"></use></svg><span data-label="Detect drops">Detect drops</span></button>
+          <button type="button" data-slide-command="show raman coordinates"><svg aria-hidden="true"><use href="#i-eye"></use></svg><span data-label="Show Raman coordinates">Show Raman coordinates</span></button>
+          <button type="button" data-slide-command="preview approach"><svg aria-hidden="true"><use href="#i-arrow"></use></svg><span data-label="Preview approach">Preview approach</span></button>
+        </div>
+        <form id="water-drop-form" aria-labelledby="dispense-water-drop" hidden>
+          <label for="water-drop-channel"><span data-label="Pump output">Pump output</span>
+            <select id="water-drop-channel">
+              <option value="1" data-label="Pump 1">Pump 1</option>
+              <option value="2" data-label="Pump 2">Pump 2</option>
+              <option value="3" data-label="Pump 3">Pump 3</option>
+              <option value="4" data-label="Pump 4">Pump 4</option>
+            </select>
+          </label>
+          <label for="water-drop-power"><span data-label="Power (%)">Power (%)</span>
+            <input type="number" id="water-drop-power" min="1" max="100" step="1" required>
+          </label>
+          <label for="water-drop-seconds"><span data-label="Run time (s)">Run time (s)</span>
+            <input type="number" id="water-drop-seconds" min="0.001" max="4294967.295" step="0.001" required>
+          </label>
+          <button type="submit" class="button primary" id="water-drop-preview" data-label="Preview drop">Preview drop</button>
+          <small id="water-drop-note" data-label="One forward pulse at the current outlet position.">One forward pulse at the current outlet position.</small>
+          <small id="water-drop-fixed" data-label="Pumps 3 and 4 require four-channel firmware and run at 100% for 0.100–2.000 s." hidden>Pumps 3 and 4 require four-channel firmware and run at 100% for 0.100–2.000 s.</small>
+        </form>
+        <form id="chat-form" class="composer">
+          <label class="sr-only" for="chat-input" data-label="Message the coordinator">Message the coordinator</label>
+          <input id="chat-input" name="message" placeholder="Ask your lab to do something…" maxlength="2000" autocomplete="off" required>
+          <div class="composer-bottom">
+            <details id="command-suggestions" class="command-suggestions">
+              <summary data-label="Insert command">Insert command</summary>
+              <div class="command-menu">
+                <div id="demo-suggestions">
+                  <button type="button">start demo</button>
+                  <button type="button">status</button>
+                </div>
+                <div id="printer-suggestions" hidden>
+                  <button type="button">status</button>
+                  <button type="button">preview 100 222 200</button>
+                  <button type="button">capture pair</button>
+                  <button type="button">detect drops</button>
+                </div>
+                <div id="pump-suggestions" hidden>
+                  <button type="button">pump firmware</button>
+                  <button type="button">pump status</button>
+                  <button type="button">pump 1 run 30</button>
+                  <button type="button">pump 2 run -40 1.5</button>
+                  <button type="button">pump 1 pulse 0.5</button>
+                  <button type="button">pump 1 off</button>
+                  <button type="button">off</button>
+                </div>
+              </div>
+            </details>
+            <span class="composer-hint"><svg aria-hidden="true"><use href="#i-optic"></use></svg><span id="composer-hint" data-label="Try start demo or status">Try start demo or status</span></span>
+            <button id="send" class="send-button" type="submit" aria-label="Send command"><svg aria-hidden="true"><use href="#i-send"></use></svg></button>
+          </div>
+          <button id="mascot-trigger" class="mascot-trigger" type="button" aria-label="Open Photonics assistant" aria-controls="mascot-panel" aria-expanded="false">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="assets/photonics-ai-poster-256.png">
+              <img src="assets/photonics-ai-idle-256.gif" alt="" width="64" height="64">
+            </picture>
+          </button>
+        </form>
+        <section id="mascot-panel" class="mascot-panel" aria-labelledby="mascot-title" hidden>
+          <div class="mascot-heading">
+            <h2 id="mascot-title" data-label="Photonics assistant">Photonics assistant</h2>
+            <button id="mascot-close" class="icon-button" type="button" aria-label="Close assistant"><svg aria-hidden="true"><use href="#i-close"></use></svg></button>
+          </div>
+          <p id="assistant-description" data-label="Start the water demo or check the run from here.">Start the water demo or check the run from here.</p>
+          <div class="actions">
+            <button id="assistant-start" class="button secondary" type="button" data-command="start demo" data-label="Start demo">Start demo</button>
+            <button class="button secondary" type="button" data-command="status" data-label="Check status">Check status</button>
+          </div>
+        </section>
+        <div class="composer-foot">
+          <span id="experiment-records" data-label="Experiment records are saved locally.">Experiment records are saved locally.</span>
+          <button class="text-button" id="dry-shortcut" type="button" hidden data-command="start cylinder dry run" data-label="Cylinder dry run · pump off">Cylinder dry run · pump off</button>
+          <button class="text-button" id="pulse-shortcut" type="button" hidden data-command="start cylinder pump run" data-label="Cylinder run · pump pulse">Cylinder run · pump pulse</button>
+          <button class="text-button" id="raman-shortcut" type="button" hidden data-command="start raman positioning" data-label="Position Raman probe">Position Raman probe</button>
+          <span id="composer-reminder" data-label="Review the head position before pumping.">Review the head position before pumping.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+<script src="session.js"></script>
+</body>
+</html>

@@ -1,0 +1,952 @@
+"""One device owner per hardware installation; all motion uses the checked Klipper watchdog."""
+
+import copy
+import fcntl
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from .hardware import pump
+from .hardware.nano import Nano, capabilities
+from .hardware.printer_client import MockPrinter, PrinterError, SSHPrinter, checked, run_prepared
+from .hardware.printer_policy import (
+    absolute_geometry,
+    check_state,
+    fixed_z_offset,
+    mesh_active,
+    number,
+    plan_absolute,
+    same_position,
+)
+from .manual_motion import tool_printer_xyz
+from .optics import CAPTURE_POSE, Camera, calibration_revision
+
+
+def _json(value):
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def _project(state, point):
+    next_state = copy.deepcopy(state)
+    for obj, key in (
+        ("motion_report", "live_position"),
+        ("toolhead", "position"),
+        ("gcode_move", "position"),
+        ("gcode_move", "gcode_position"),
+    ):
+        next_state[obj][key][:3] = point
+    next_state["gcode_move"]["gcode_position"][2] -= fixed_z_offset(state)
+    return next_state
+
+
+def _route_summary(movement, leg):
+    return {
+        "leg": leg,
+        "start": movement["start"],
+        "end": movement["end"],
+        "waypoints": movement["targets"],
+        "speeds_mm_s": movement["step_speeds_mm_s"],
+        "limits": movement["firmware_limits_mm"],
+        "z_offset_mm": movement["z_offset_mm"],
+    }
+
+
+def _route(state, end, leg, speed_mm_s=None, *, mesh_preview=False):
+    target = dict(zip("xyz", end))
+    xy_speed, z_speed = 10.0, 5.0
+    if speed_mm_s is not None:
+        start = state["motion_report"]["live_position"]
+        if any(round(start[i], 3) != round(end[i], 3) for i in (0, 1)):
+            xy_speed = speed_mm_s
+        if round(start[2], 3) != round(end[2], 3):
+            z_speed = speed_mm_s
+    if mesh_preview:
+        movement = absolute_geometry(state, target, xy_speed, clearance_path=True,
+                                     z_speed=z_speed, allow_mesh_geometry=True)
+    else:
+        movement = plan_absolute(state, target, xy_speed, clearance_path=True, z_speed=z_speed)
+    return movement, _route_summary(movement, leg)
+
+
+def _same_route(new, approved):
+    return (
+        same_position(new["start"], approved["start"])
+        and len(new["waypoints"]) == len(approved["waypoints"])
+        and all(
+            same_position(a, b) for a, b in zip(new["waypoints"], approved["waypoints"])
+        )
+        and all(
+            new[k] == approved[k]
+            for k in ("limits", "z_offset_mm", "speeds_mm_s", "leg")
+        )
+    )
+
+
+def _empty_reference(pair):
+    if (
+        pair.get("quality") != "ok"
+        or pair.get("drops")
+        or not pair.get("slide_center_xy")
+    ):
+        raise ValueError(
+            "A registered, empty slide with a clear stereo boundary is required."
+        )
+    if len(pair.get("slide_polygon_xy", [])) != 4:
+        raise ValueError("Slide boundary missing; acquire a new registered pair.")
+
+
+def _in_slide(point, polygon):
+    # Convex ordered quadrilateral. Require a 1 mm interior margin for a deposition target.
+    distances = []
+    for first, second in zip(polygon, polygon[1:] + polygon[:1]):
+        dx, dy = second[0] - first[0], second[1] - first[1]
+        length = math.hypot(dx, dy)
+        if not length:
+            return False
+        distances.append(
+            (dx * (point[1] - first[1]) - dy * (point[0] - first[0])) / length
+        )
+    return min(distances) >= 1 or max(distances) <= -1
+
+
+def _state_pose(state):
+    velocity = number(state["motion_report"]["live_velocity"], "Velocity")
+    if (
+        state["webhooks"]["state"] != "ready"
+        or set(state["toolhead"]["homed_axes"]) != set("xyz")
+        or state["print_stats"]["state"] not in {"standby", "complete"}
+        or abs(velocity) > 0.001
+    ):
+        raise ValueError("Capture requires an idle, ready printer with XYZ homed.")
+    live = state["motion_report"]["live_position"][:3]
+    if not all(
+        same_position(live, point)
+        for point in (state["toolhead"]["position"], state["gcode_move"]["position"])
+    ):
+        raise ValueError(
+            "Printer positions disagree. Wait for queued motion to settle."
+        )
+    return {"capture_pose": live, "motion_time": state["toolhead"].get("print_time")}
+
+
+class Devices:
+    def __init__(self, mode, data_dir):
+        if mode not in {"simulation", "hardware"}:
+            raise ValueError("Unknown equipment mode")
+        self.mode, self.data_dir = mode, Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        key_path = self.data_dir / ".device-plan-key"
+        try:
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as f:
+                f.write(secrets.token_bytes(32))
+        self.key = key_path.read_bytes()
+        if len(self.key) != 32:
+            raise ValueError("Device plan signing key is unavailable.")
+        self.owner = None
+        self.lock = threading.Lock()
+        self.fresh = {}
+        self.nano = Nano()
+        self.desk_reserved = False
+        self.generation = secrets.randbits(40)
+        self.printer = None
+        if mode == "hardware":
+            # Independent of data_dir: two runtime instances cannot own the same physical equipment.
+            lock_path = Path.home() / ".photonics-lab-hardware.lock"
+            self.owner = lock_path.open("a")
+            try:
+                fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.owner.close()
+                raise RuntimeError("Another service owns the lab hardware.")
+        else:
+            self.printer = MockPrinter()
+            pose_file = self.data_dir / "mock-position.json"
+            pose = (
+                json.loads(pose_file.read_text())
+                if pose_file.exists()
+                else list(CAPTURE_POSE)
+            )
+            self.printer.state = _project(self.printer.state, pose)
+        self.camera = Camera(mode, self.data_dir, lambda: _state_pose(self._state()))
+
+    def _printer(self):
+        if self.printer is None:
+            self.printer = SSHPrinter()
+        return self.printer
+
+    def _state(self):
+        return checked(self._printer(), {"action": "status"})["state"]
+
+    def _motion_enabled(self):
+        return self.mode == "simulation" or os.environ.get("PRINTER_ALLOW_MOTION") == "1"
+
+    def _pump(self):
+        return (
+            self.nano.status()
+            if self.mode == "hardware"
+            else capabilities(pump.PWM4_FIRMWARE)
+        )
+
+    def _pump_status(self):
+        with self.nano.lock:
+            if self.desk_reserved:
+                return {"connected": None, "owner": "instrument desk", "channels": []}
+            return self._pump()
+
+    def _device_profile(self, *, require_deposition=False):
+        path = os.getenv("LAB_DEVICE_PROFILE") if self.mode == "hardware" else None
+        if path:
+            return json.loads(Path(path).read_text())
+        if require_deposition and self.mode == "hardware":
+            raise ValueError("Set LAB_DEVICE_PROFILE with the measured absolute pump deposition Z.")
+        return {}
+
+    def _outlet_offset(self, channel, profile):
+        from .hardware import __file__ as drivers
+
+        if type(channel) is not int or channel not in (1, 2, 3, 4):
+            raise ValueError("Choose pump 1, 2, 3 or 4.")
+        overrides = profile.get("pump_offsets_xy_mm", {})
+        if str(channel) in overrides:
+            offset = overrides[str(channel)]
+        else:
+            offsets = json.loads(Path(drivers).with_name("tool-offsets.raman-20261205.json").read_text())
+            offset = offsets[f"pump_{channel}"]["tip_from_nozzle_mm"][:2]
+        if not isinstance(offset, list) or len(offset) != 2:
+            raise ValueError("Expected a calibrated XY outlet offset.")
+        return [number(n, "Outlet offset") for n in offset]
+
+    def _configuration(self, channel):
+        profile = self._device_profile(require_deposition=True)
+        xy = self._outlet_offset(channel, profile)
+        z = (number(profile.get("pump_working_z_mm", {}).get(str(channel)), "Verified deposition Z")
+             if self.mode == "hardware" else 20.0)
+        revision = hashlib.sha256(
+            _json(
+                [
+                    self.mode,
+                    channel,
+                    xy,
+                    z,
+                    self._camera_revision(),
+                    profile,
+                    os.getenv("LAB_PUMP_PORT") if self.mode == "hardware" else None,
+                    os.getenv("SSH_HOST") if self.mode == "hardware" else None,
+                ]
+            )
+        ).hexdigest()
+        return xy, z, revision
+
+    def _camera_revision(self):
+        return (
+            calibration_revision() if self.mode == "hardware" else "synthetic-stereo-v1"
+        )
+
+    def _raman_offset(self):
+        from .hardware import __file__ as drivers
+
+        path = Path(
+            (os.getenv("LAB_RAMAN_XY_PROFILE") if self.mode == "hardware" else None)
+            or Path(drivers).with_name("raman-glass-xy-20261210.json")
+        )
+        profile = json.loads(path.read_text())
+        spot, nozzle = profile["raman_spot_xy_mm"], profile["nozzle_xy_mm"]
+        if len(spot) != 2 or len(nozzle) != 2:
+            raise ValueError("Raman XY calibration has invalid dimensions.")
+        offset = [number(s, "Spot") - number(n, "Nozzle") for s, n in zip(spot, nozzle)]
+        revision = hashlib.sha256(
+            _json(
+                [
+                    profile,
+                    self.mode,
+                    self._camera_revision(),
+                    os.getenv("SSH_HOST") if self.mode == "hardware" else None,
+                ]
+            )
+        ).hexdigest()
+        return offset, revision
+
+    def _motion_offset(self, motion):
+        if motion["frame"] == "raman_absolute":
+            return self._raman_offset()
+        xy = self._outlet_offset(motion["channel"], self._device_profile())
+        return xy, hashlib.sha256(_json([motion["channel"], xy])).hexdigest()
+
+    def _signature(self, plan):
+        fields = ("mode", "purpose", "device_run_id", "nonce", "routes", "dose")
+        if plan["purpose"] == "four_pump_cycle":
+            fields += ("calibration_revision", "blockers")
+        elif plan["purpose"] == "manual_move":
+            fields += ("motion", "printer_host", "motion_enabled", "preview_blocker")
+            if plan["motion"]["frame"] in ("raman_absolute", "pump_absolute"):
+                fields += ("calibration_revision",)
+        elif plan["purpose"] == "manual_pump":
+            fields += ("pump_port", "pump_enabled")
+        else:
+            fields += (
+                "preview_slide_center_xy",
+                "target_xy",
+                "calibration_revision",
+                "capture_pose",
+                "slide_polygon_xy",
+            )
+        if plan["purpose"] == "pump_off_rehearsal":
+            fields += ("pump_channel",)
+        return hmac.digest(
+            self.key, _json({k: plan[k] for k in fields}), "sha256"
+        ).hex()
+
+    def _validate(self, plan):
+        if plan["mode"] != self.mode or not hmac.compare_digest(
+            self._signature(plan), plan["device_proof"]
+        ):
+            raise ValueError("Physical plan differs from its device preview.")
+        if plan["purpose"] == "four_pump_cycle":
+            _, _, _, revision, blockers = self._cycle_setup()
+            if plan["blockers"] or blockers or revision != plan["calibration_revision"]:
+                raise ValueError("Cycle configuration changed or is locked. Refresh the route before approval.")
+            return
+        if plan["purpose"] == "manual_pump":
+            if plan["pump_port"] != os.getenv("LAB_PUMP_PORT"):
+                raise ValueError("Pump port changed. Preview the pulse again.")
+            return
+        if plan["purpose"] == "manual_move":
+            if plan["printer_host"] != self._manual_host():
+                raise ValueError("Printer connection changed; preview the move again.")
+            if plan["motion"]["frame"] in ("raman_absolute", "pump_absolute"):
+                if plan["calibration_revision"] != self._motion_offset(plan["motion"])[1]:
+                    raise ValueError("Tool calibration changed. Refresh the movement preview.")
+            return
+        revision = (
+            self._raman_offset()[1]
+            if plan["purpose"] == "inspect_center"
+            else self._configuration(
+                plan["pump_channel"]
+                if plan["purpose"] == "pump_off_rehearsal"
+                else plan["dose"]["channel"]
+            )[2]
+        )
+        if revision != plan["calibration_revision"]:
+            raise ValueError("Calibration changed; prepare a new preview.")
+
+    def _capture(self, args):
+        args = dict(args)
+        if args.get("source_pair"):
+            return self.camera.capture(args)
+        if self.mode == "simulation":
+            if not same_position(
+                _state_pose(self._state())["capture_pose"], CAPTURE_POSE
+            ):
+                raise ValueError("Stereo capture requires the registered camera pose.")
+            args["captured_at"] = args.get("now", time.time())
+            scenario = args.get("scenario", "drying")
+            args["scenario"] = {"offset": "shift", "drying": "mixed"}.get(
+                scenario, scenario
+            )
+        plan = args.get("plan")
+        if plan:
+            self._validate(plan)
+        result = self.camera.capture(args)
+        if args["kind"] == "observation":
+            run_dir = self.data_dir / "runs" / args["run_id"]
+            tmp = run_dir / ("last-observation-" + uuid.uuid4().hex + ".tmp")
+            tmp.write_bytes(
+                _json(
+                    {
+                        "target_xy": (plan or {}).get("target_xy"),
+                        "scenario": args.get("scenario"),
+                        "index": args.get("index", 0),
+                        "capture_id": result["capture_id"],
+                    }
+                )
+            )
+            os.replace(tmp, run_dir / "last-observation.json")
+        if plan and args["kind"] == "reference":
+            self.fresh.pop(plan["device_proof"], None)
+            self._reference_marker(plan).unlink(missing_ok=True)
+            if result.get("quality") != "ok" or result.get("drops"):
+                return result
+            _empty_reference(result)
+            corners = result["slide_polygon_xy"]
+            corner_drift = max(
+                min(math.dist(old, new) for new in corners)
+                for old in plan["slide_polygon_xy"]
+            )
+            if (
+                not _in_slide(plan["target_xy"], corners)
+                or corner_drift > 1.0
+                or math.dist(result["slide_center_xy"], plan["preview_slide_center_xy"])
+                > 1.0
+            ):
+                raise ValueError(
+                    "Slide position changed since preview. Capture and approve a new route."
+                )
+            self._reference_marker(plan).write_text(result["capture_id"])
+            self.fresh[plan["device_proof"]] = time.monotonic()
+        return result
+
+    def _observed_target(self, args):
+        run_id = args["run_id"]
+        if not isinstance(run_id, str) or not re.fullmatch(
+            r"[a-zA-Z0-9_-]{1,128}", run_id
+        ):
+            raise ValueError("Invalid run ID.")
+        marker = self.data_dir / "runs" / run_id / "last-observation.json"
+        if not marker.exists():
+            raise ValueError(
+                "Acquire a measured stereo observation before requesting a corrected route."
+            )
+        last = json.loads(marker.read_text())
+        pair = self.camera.capture(
+            {
+                "run_id": run_id,
+                "kind": "observation",
+                "index": last["index"],
+                "plan": {"target_xy": last["target_xy"]},
+                "scenario": last["scenario"],
+                "captured_at": args.get("now", time.time()),
+            }
+        )
+        xy = args["target_xy"]
+        if not isinstance(xy, (list, tuple)) or len(xy) != 2:
+            raise ValueError("Choose the measured XY center of the drop.")
+        xy = [number(n, "Drop center") for n in xy]
+        matches = [
+            d
+            for d in pair["drops"]
+            if d.get("status") == "matched"
+            and d.get("center_xy")
+            and math.dist(d["center_xy"], xy) <= 1.0
+        ]
+        if (
+            pair.get("center_quality", pair["quality"]) != "ok"
+            or len(matches) != 1
+            or not pair.get("slide_polygon_xy")
+            or not _in_slide(xy, pair["slide_polygon_xy"])
+            or not all(0 <= v <= 200 for v in xy)
+        ):
+            raise ValueError(
+                "Corrected target is not confirmed by a fresh stereo pair."
+            )
+        return pair
+
+    def _preview_center(self, args):
+        state = self._state()
+        if not same_position(_state_pose(state)["capture_pose"], CAPTURE_POSE):
+            raise ValueError(
+                "A corrected route must start at the registered capture pose."
+            )
+        pair = self._observed_target(args)
+        xy = list(args["target_xy"])
+        offset, revision = self._raman_offset()
+        endpoint = [xy[0] - offset[0], xy[1] - offset[1], CAPTURE_POSE[2]]
+        movement, a = _route(state, endpoint, "retarget")
+        _, b = _route(_project(state, movement["end"]), list(CAPTURE_POSE), "return")
+        plan = {
+            "device_run_id": args["run_id"],
+            "nonce": secrets.token_hex(12),
+            "purpose": "inspect_center",
+            "mode": self.mode,
+            "target_xy": xy,
+            "dose": None,
+            "calibration_revision": revision,
+            "capture_pose": list(CAPTURE_POSE),
+            "tool": "Raman spot XY at travel height",
+            "focus_z_mm": None,
+            "preview_slide_center_xy": pair["slide_center_xy"],
+            "slide_polygon_xy": pair["slide_polygon_xy"],
+            "reference_images": pair["images"],
+            "routes": [a, b],
+        }
+        plan["device_proof"] = self._signature(plan)
+        return plan
+
+    def _manual_host(self):
+        return os.getenv("SSH_HOST") if self.mode == "hardware" else None
+
+    def _preview_manual(self, args):
+        motion = args.get("motion")
+        required = {"frame", "axes"}
+        if isinstance(motion, dict) and motion.get("frame") == "pump_absolute":
+            required.add("channel")
+        if not isinstance(motion, dict) or set(motion) - {"speed_mm_s"} != required:
+            raise ValueError("Specify the motion frame and the printer axes in millimeters.")
+        axes = motion["axes"]
+        if motion["frame"] not in ("relative", "absolute", "raman_absolute", "pump_absolute"):
+            raise ValueError("Use relative or absolute printer coordinates.")
+        if not isinstance(axes, dict) or not axes or not axes.keys() <= {"x", "y", "z"}:
+            raise ValueError("Specify at least one of the printer axes x, y or z.")
+        state = self._state()
+        has_mesh = mesh_active(state.get("bed_mesh"))
+        start, _ = check_state(
+            state, stationary=True, z_offset=fixed_z_offset(state),
+            allow_mesh_z_correction=has_mesh,
+        )
+        end = list(start)
+        for axis, value in axes.items():
+            i = "xyz".index(axis)
+            value = number(value, axis.upper() + " in millimeters")
+            end[i] = start[i] + value if motion["frame"] == "relative" else value
+        if motion["frame"] in ("raman_absolute", "pump_absolute"):
+            if set(axes) != set("xyz"):
+                raise ValueError("Specify the tool target X and Y and absolute printer Z.")
+            offset, revision = self._motion_offset(motion)
+            end = tool_printer_xyz(dict(zip("xyz", end)), offset)
+        speed = number(motion["speed_mm_s"], "Speed in mm/s") if "speed_mm_s" in motion else None
+        _, route = _route(state, end, "manual_move", speed, mesh_preview=has_mesh)
+        if has_mesh:
+            blocker = "bed_mesh_active"
+        else:
+            blocker = None if self._motion_enabled() else "motion_disabled"
+        if not route["waypoints"]:
+            raise ValueError("Requested move is already at the current printer position.")
+        plan = {
+            "device_run_id": args["run_id"],
+            "nonce": secrets.token_hex(12),
+            "purpose": "manual_move",
+            "mode": self.mode,
+            "motion": motion,
+            "motion_enabled": blocker is None,
+            "preview_blocker": blocker,
+            "printer_host": self._manual_host(),
+            "routes": [route],
+            "dose": None,
+        }
+        if motion["frame"] in ("raman_absolute", "pump_absolute"):
+            plan["calibration_revision"] = revision
+        plan["device_proof"] = self._signature(plan)
+        return plan
+
+    def _cycle_setup(self):
+        profile = self._device_profile()
+        offsets = [self._outlet_offset(i, profile) for i in range(1, 5)]
+        raman, raman_revision = self._raman_offset()
+        board = self._pump()
+        if not set(range(1, 5)).issubset(board["channels"]):
+            raise ValueError("This cycle requires four connected pump channels.")
+        blockers = []
+        if not self._motion_enabled():
+            blockers.append("motionLocked")
+        if self.mode == "hardware":
+            if os.getenv("LAB_ALLOW_DISPENSE") != "1":
+                blockers.append("cycleDosingLocked")
+            if any(profile.get("pump_working_z_mm", {}).get(str(i)) != 2 for i in range(1, 5)):
+                blockers.append("cycleWorkingZ")
+        revision = hashlib.sha256(_json([offsets, profile, raman_revision, board["firmware"],
+                                         self._manual_host(), os.getenv("LAB_PUMP_PORT")])).hexdigest()
+        return offsets, raman, board["firmware"], revision, blockers
+
+    def _preview_cycle(self, run_id):
+        offsets, raman, firmware, revision, blockers = self._cycle_setup()
+        try:
+            state = self._state()
+        except PrinterError:
+            # The calibrated stops are still useful to review. Only a new live
+            # preview can supply the initial pose, checked path and approval.
+            state = None
+            blockers.append("cyclePrinterOffline")
+        mesh = state is not None and mesh_active(state.get("bed_mesh"))
+        if mesh:
+            blockers.append("bedMeshPreview")
+        routes = []
+
+        def add(leg, point, *, target=None, dose=None):
+            nonlocal state
+            if state is None:
+                route = {"leg": leg, "end": point}
+            else:
+                _, route = _route(state, point, leg, mesh_preview=mesh)
+                state = _project(state, route["end"])
+            if target is not None:
+                route["tool_target"] = target
+            if dose is not None:
+                route["dose_after_arrival"] = dose
+            routes.append(route)
+
+        home = [100, 222, 200]
+        target = {"x": 100, "y": 100, "z": 2}
+        add("cycleHome", home)
+        add("cycleNozzle", list(target.values()))
+        for channel, offset in enumerate(offsets, 1):
+            add(f"lift_{channel}", [*routes[-1]["end"][:2], 20])
+            add(f"pump_{channel}", tool_printer_xyz(target, offset), target=list(target.values()),
+                dose={"channel": channel, "power_pct": 100, "seconds": 2, "firmware": firmware})
+        add("lift_raman", [*routes[-1]["end"][:2], 20])
+        target = {**target, "z": 5}
+        add("cycleRaman", tool_printer_xyz(target, raman), target=list(target.values()))
+        add("cycleReturn", home)
+        plan = {"purpose": "four_pump_cycle", "mode": self.mode, "device_run_id": run_id,
+                "nonce": secrets.token_hex(12), "calibration_revision": revision,
+                "blockers": blockers, "routes": routes, "dose": None}
+        plan["device_proof"] = self._signature(plan)
+        return plan
+
+    def _preview(self, args):
+        if not isinstance(args.get("run_id"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", args["run_id"]):
+            raise ValueError("Invalid run ID.")
+        purpose = args.get("purpose", "footprint")
+        if purpose == "four_pump_cycle":
+            return self._preview_cycle(args["run_id"])
+        if purpose == "inspection_position":
+            if same_position(_state_pose(self._state())["capture_pose"], CAPTURE_POSE):
+                return {"at_capture_pose": True}
+            return self._preview_manual({**args, "motion": {"frame": "absolute", "axes": dict(zip("xyz", CAPTURE_POSE))}})
+        if purpose == "manual_move":
+            return self._preview_manual(args)
+        if purpose == "inspect_center":
+            return self._preview_center(args)
+        if purpose not in {"footprint", "pump_off_rehearsal", "manual_pump"}:
+            raise ValueError("Unknown device plan purpose.")
+        run_id = args["run_id"]
+        channel = args.get("pump_channel", 1)
+        board = self._pump()
+        if type(channel) is not int or channel not in board["channels"]:
+            raise ValueError("Select an available Nano channel.")
+        dose = None
+        if purpose in {"footprint", "manual_pump"}:
+            power = args.get("power_pct", 100)
+            _, power = pump.pwm_power(channel, power)
+            if purpose == "footprint" and power < 0:
+                raise ValueError("Use a forward deposition pulse.")
+            seconds = number(args.get("seconds", 0.5), "Pulse duration")
+            ms = (pump.pwm_parameters(channel, power, seconds)[2]
+                  if purpose == "manual_pump" and "timed_pwm" in board["modes"]
+                  else pump.pulse_duration_ms(seconds))
+            if abs(ms / 1000 - seconds) > 1e-9:
+                raise ValueError("Use a whole number of milliseconds.")
+            if power != 100 and "timed_pwm" not in board["modes"]:
+                raise ValueError(
+                    "Selected Nano firmware only supports a fixed-output pulse."
+                )
+            dose = {
+                "channel": channel,
+                "power_pct": power,
+                "seconds": seconds,
+                "firmware": board["firmware"],
+            }
+        if purpose == "manual_pump":
+            plan = {"purpose": purpose, "mode": self.mode, "device_run_id": run_id,
+                    "nonce": secrets.token_hex(12), "routes": [], "dose": dose,
+                    "pump_port": os.getenv("LAB_PUMP_PORT"), "pump_enabled": self.manual_pump_enabled()}
+            plan["device_proof"] = self._signature(plan)
+            return plan
+        offset, z, revision = self._configuration(channel)
+        state = self._state()
+        pose = _state_pose(state)["capture_pose"]
+        if not same_position(pose, CAPTURE_POSE):
+            raise ValueError(
+                f"Set the printer to registered capture pose {list(CAPTURE_POSE)} and preview again."
+            )
+        pair = self._capture(
+            {
+                "run_id": run_id,
+                "kind": "reference",
+                "index": 0,
+                **{k: args[k] for k in ("scenario", "now") if k in args},
+            }
+        )
+        _empty_reference(pair)
+        xy = (
+            pair["slide_center_xy"]
+            if args.get("target_xy") is None
+            else args["target_xy"]
+        )
+        if not isinstance(xy, (list, tuple)) or len(xy) != 2:
+            raise ValueError("Target must have two bed coordinates.")
+        xy = [number(n, "Bed coordinate") for n in xy]
+        if any(not 0 <= val <= 200 for val in xy) or not _in_slide(
+            xy, pair["slide_polygon_xy"]
+        ):
+            raise ValueError("Target is outside the registered slide interior.")
+        endpoint = [xy[0] - offset[0], xy[1] - offset[1], z]
+        approach, a = _route(state, endpoint, "approach")
+        _, b = _route(_project(state, approach["end"]), list(CAPTURE_POSE), "return")
+        plan = {
+            "device_run_id": run_id,
+            "purpose": purpose,
+            "pump_channel": channel,
+            "nonce": secrets.token_hex(12),
+            "mode": self.mode,
+            "target_xy": xy,
+            "calibration_revision": revision,
+            "capture_pose": list(CAPTURE_POSE),
+            "preview_slide_center_xy": pair["slide_center_xy"],
+            "slide_polygon_xy": pair["slide_polygon_xy"],
+            "reference_images": pair["images"],
+            "routes": [a, b],
+            "dose": dose,
+        }
+        plan["device_proof"] = self._signature(plan)
+        return plan
+
+    def _authorized(self, generation):
+        with self.nano.lock:
+            if type(generation) is not int or generation != self.generation:
+                raise ValueError("The physical command was cancelled before dispatch.")
+
+    def _reference_marker(self, plan):
+        return (
+            self.data_dir
+            / "runs"
+            / plan["device_run_id"]
+            / ("empty-slide-" + plan["device_proof"])
+        )
+
+    def _move(self, plan, leg, generation):
+        self._authorized(generation)
+        self._validate(plan)
+        if leg not in {r["leg"] for r in plan["routes"]}:
+            raise ValueError("Motion leg must be present in the approved route.")
+        if not self._motion_enabled():
+            raise ValueError("PRINTER_ALLOW_MOTION=1 is required to execute motion.")
+        if plan["purpose"] == "manual_move" and plan["preview_blocker"]:
+            raise ValueError("This preview was blocked; prepare a fresh preview before motion.")
+        route = next(r for r in plan["routes"] if r["leg"] == leg)
+        speed = plan["motion"].get("speed_mm_s") if leg == "manual_move" else None
+        movement, fresh = _route(self._state(), route["end"], leg, speed)
+        if not _same_route(fresh, route):
+            raise ValueError(
+                "Starting pose, trajectory or printer limits changed; preview again."
+            )
+        if leg == "approach":
+            marker = self._reference_marker(plan)
+            if not marker.is_file():
+                raise ValueError(
+                    "A fresh verified reference pair is required at the capture pose."
+                )
+            if time.monotonic() - self.fresh.get(plan["device_proof"], -math.inf) > 120:
+                # The runner can restart between reference and approach. Confirm the
+                # slide is still empty at the approved location before dispatch.
+                reference = self._capture(
+                    {"run_id": plan["device_run_id"], "kind": "reference", "plan": plan}
+                )
+                _empty_reference(reference)
+            marker.unlink()
+            self.fresh.pop(plan["device_proof"], None)
+        if leg == "retarget":
+            self._observed_target(
+                {"run_id": plan["device_run_id"], "target_xy": plan["target_xy"]}
+            )
+        if self.mode == "hardware":
+            self.nano.require_idle()
+        self._authorized(generation)
+        if not fresh["waypoints"] and plan["purpose"] == "four_pump_cycle":
+            return {"acknowledged": True, "leg": leg, "position": fresh["start"], "mode": self.mode}
+        reply = run_prepared(self._printer(), None, None, movement)
+        if not same_position(reply["reported_position"], route["end"]):
+            raise ValueError("Printer did not confirm the approved endpoint.")
+        if self.mode == "simulation":
+            temp = self.data_dir / "mock-position.tmp"
+            temp.write_text(json.dumps(reply["reported_position"]))
+            temp.replace(self.data_dir / "mock-position.json")
+        return {
+            "acknowledged": True,
+            "leg": leg,
+            "position": reply["reported_position"],
+            "mode": self.mode,
+        }
+
+    def manual_pump_enabled(self):
+        return self.mode == "simulation" or os.getenv("LAB_ALLOW_MANUAL_PUMP") == "1"
+
+    def _dispense(self, plan, generation, leg=None):
+        self._authorized(generation)
+        self._validate(plan)
+        route = None
+        dose = plan["dose"]
+        marker_name = "dose-submitted-" + plan["device_proof"]
+        if plan["purpose"] == "four_pump_cycle":
+            route = next((item for item in plan["routes"] if item["leg"] == leg), None)
+            dose = (route or {}).get("dose_after_arrival")
+            if dose:
+                marker_name += "-" + leg
+        elif leg is not None:
+            raise ValueError("Unexpected dose leg.")
+        if dose is None:
+            raise ValueError("No dispense is authorized by this motion-only route.")
+        if plan["purpose"] == "manual_pump":
+            if not plan["pump_enabled"] or not self.manual_pump_enabled():
+                raise ValueError("Manual pump control is disabled.")
+        elif self.mode == "hardware" and os.environ.get("LAB_ALLOW_DISPENSE") != "1":
+            raise ValueError(
+                "LAB_ALLOW_DISPENSE=1 is required for a commissioned timed dose."
+            )
+        if plan["purpose"] != "manual_pump":
+            route = route or plan["routes"][0]
+            movement, _ = _route(self._state(), route["end"], "approach")
+            if (not same_position(movement["start"], route["end"])
+                or movement["firmware_limits_mm"] != route["limits"]
+                or movement["z_offset_mm"] != route["z_offset_mm"]):
+                raise ValueError("Printer is not at the approved deposition pose and calibration.")
+        if self._pump()["firmware"] != dose["firmware"]:
+            raise ValueError("Nano protocol changed since preview.")
+        directory = self.data_dir / "runs" / plan["device_run_id"]
+        directory.mkdir(parents=True, exist_ok=True)
+        marker = directory / marker_name
+        try:
+            with marker.open("xb") as f:
+                f.write(
+                    _json(
+                        {
+                            "submitted_at": time.time(),
+                            "mode": self.mode,
+                            "dose": dose,
+                        }
+                    )
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            directory_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except FileExistsError:
+            raise ValueError(
+                "The dose on this preview has already been submitted."
+            ) from None
+        if self.mode == "hardware":
+            result = self.nano.pulse(dose, lambda: self._authorized(generation))
+        else:
+            self._authorized(generation)
+            result = {"acknowledged": True}
+        return {**result, "dose": dose, "mode": self.mode}
+
+    def status(self):
+        def observe(func):
+            try:
+                return func()
+            except (
+                ValueError,
+                OSError,
+                RuntimeError,
+                KeyError,
+                subprocess.SubprocessError,
+                pump.PumpError,
+            ) as error:
+                return {"connected": False, "error": str(error)}
+
+        def printer():
+            state = self._state()
+            return {
+                "connected": True,
+                "pose": state["motion_report"]["live_position"][:3],
+                "state": state["webhooks"]["state"],
+                "homed_axes": state["toolhead"]["homed_axes"],
+                "motion_enabled": self._motion_enabled(),
+            }
+
+        board, stage, cameras = (
+            observe(self._pump_status),
+            observe(printer),
+            observe(self.camera.status),
+        )
+        return {
+            "mode": self.mode,
+            "printer": stage,
+            "pump": {**board, "manual_enabled": self.manual_pump_enabled()},
+            "cameras": cameras,
+            "raman": {"available": False},
+            "capabilities": [
+                s
+                for s, present in (
+                    ("camera.capture", cameras.get("connected")),
+                    ("printer.move", stage.get("connected")),
+                    ("pump.dispense", board.get("connected")),
+                )
+                if present
+            ],
+        }
+
+    def call(self, name, args):
+        if name == "status":
+            return self.status()
+        if name == "stop_channel":
+            channel = args.get("channel")
+            if type(channel) is not int or channel not in pump.CHANNELS:
+                raise ValueError("Select a valid pump channel.")
+            with self.nano.lock:
+                if self.nano.interrupt:
+                    raise ValueError("Use All pumps off to interrupt the active dose.")
+                if self.mode == "hardware":
+                    pump.stop_channel(self.nano.connect(), channel)
+            return {"mode": self.mode, "channel": channel, "acknowledged": True}
+        if name == "permit":
+            with self.nano.lock:
+                return {"generation": self.generation}
+        if name in {"all_off", "stop_motion"}:
+            with self.nano.lock:
+                self.generation += 1
+                if name == "all_off":
+                    result = (
+                        self.nano.off()
+                        if self.mode == "hardware"
+                        else {"acknowledged": True}
+                    )
+                    return {**result, "mode": self.mode}
+            return checked(self._printer(), {"action": "stop"})
+        if (
+            "run_id" in args
+            and args.get("plan")
+            and args["run_id"] != args["plan"].get("device_run_id")
+        ):
+            raise ValueError("Device preview belongs to a different experiment.")
+        with self.lock:
+            if name == "clear_motion_mesh":
+                plan = args["plan"]
+                self._validate(plan)
+                if (not self._motion_enabled() or plan["purpose"] != "manual_move"
+                    or plan["preview_blocker"] != "bed_mesh_active"):
+                    raise ValueError("Prepare an active-mesh manual move preview first.")
+                mesh = self._state()["bed_mesh"]
+                profile = mesh.get("profile_name")
+                if mesh_active(mesh):
+                    if not profile or profile not in (mesh.get("profiles") or {}):
+                        raise ValueError("Save the current bed mesh at the printer before unloading it.")
+                    checked(self._printer(), {"action": "mesh-clear"})
+                return {"previous_profile": profile, "mesh_active": False}
+            if name == "capture":
+                pair = self._capture(args)
+                matched = [d for d in pair.get("drops", []) if d.get("status") == "matched" and d.get("center_xy")]
+                if matched:
+                    try:
+                        offset, revision = self._raman_offset()
+                    except (KeyError, TypeError, OSError, ValueError):
+                        pair["raman_calibration_error"] = "Raman XY calibration is unavailable."
+                    else:
+                        pair["raman_calibration_revision"] = revision
+                        for drop in matched:
+                            drop["raman_xy_mm"] = [round(x - shift, 3) for x, shift in zip(drop["center_xy"], offset)]
+                return pair
+            if name == "preview":
+                return self._preview(args)
+            if name == "move":
+                return self._move(args["plan"], args["leg"], args.get("generation"))
+            if name == "dispense":
+                return self._dispense(args["plan"], args.get("generation"), args.get("leg"))
+        raise ValueError("Unknown device operation")
+
+    def close(self):
+        try:
+            self.camera.close()
+        finally:
+            try:
+                self.nano.close()
+            finally:
+                if self.owner:
+                    self.owner.close()

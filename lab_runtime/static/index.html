@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#f5f6f0" />
+    <title>PhotonicsAI · Autonomous Lab</title>
+    <link rel="stylesheet" href="/static/lab.css" />
+    <script type="module" src="/static/lab.js"></script>
+  </head>
+  <body>
+    <a id="skip" href="#workspace" data-t="skip">Skip to experiment</a>
+    <header>
+      <div class="identity">
+        <span class="brand-mark" aria-hidden="true"></span
+        ><span>Photonics<span class="brand-accent">AI</span></span
+        ><span class="suite" data-t="lab">Autonomous Lab</span>
+      </div>
+      <div class="toolbar">
+        <span id="mode" class="chip"></span
+        ><button type="button" class="quiet" id="language" lang="hy">Հայերեն</button
+        ><button type="button" class="off" id="off">
+          <span class="stop-mark" aria-hidden="true"></span><span data-t="allOff">All pumps off</span>
+        </button>
+      </div>
+    </header>
+    <div class="shell">
+      <aside>
+        <button type="button" id="new" class="new-button">
+          <span aria-hidden="true">＋</span> <span data-t="new">New experiment</span>
+        </button>
+        <section class="history">
+          <h2 data-t="experiments">Experiments</h2>
+          <nav id="history" aria-label="Experiments"></nav>
+        </section>
+        <section class="instruments">
+          <h2 data-t="instruments">Instruments</h2>
+          <div id="devices"></div>
+        </section>
+      </aside>
+      <main id="workspace" tabindex="-1">
+        <div id="alerts" role="alert" hidden></div>
+        <div id="notice" class="notice" role="status" hidden></div>
+        <div class="heading">
+          <div>
+            <div class="run-meta" id="run-meta"></div>
+            <h1 id="page-title" data-t="new"></h1>
+          </div>
+          <div id="controls"></div>
+        </div>
+        <section class="panel" id="lab-tools">
+          <div class="equipment-actions">
+            <button type="button" id="open-instruments" data-t="instrumentControls">All instrument controls</button>
+            <button type="button" id="end-instruments" aria-describedby="desk-reservation" hidden></button>
+            <label id="desk-scene-label" hidden><span data-t="cameraReplay">Simulated camera scene</span><select id="desk-scene">
+              <option value="slide" data-t="slideReplay">Slide with three drops</option>
+              <option value="cap" data-t="markedReplay">Marked cylinder</option>
+              <option value="original" data-t="originalReplay">Original cylinder</option>
+            </select></label>
+            <button type="button" id="home-preview" data-t="homePreview">Preview home</button>
+            <button type="button" id="detect-glass" data-t="detectGlass">Detect glass</button>
+            <button type="button" id="detect-drops" data-t="detectDrops">Detect drops</button>
+          </div>
+          <p id="desk-reservation" class="hint" data-t="deskReservation" hidden></p>
+          <form id="pump-form" class="equipment-actions">
+            <label><span data-t="pump">Pump</span><select id="pump-channel" required></select></label>
+            <label><span data-t="pumpPower">Power (%)</span><input id="pump-power" type="number" min="1" max="100" value="50" required /></label>
+            <label><span data-t="pumpDirection">Direction</span><select id="pump-direction"><option value="1" data-t="forward">Forward</option><option value="-1" data-t="reverse">Reverse</option></select></label>
+            <label><span data-t="pumpSeconds">Duration (s)</span><input id="pump-seconds" type="number" min="0.001" step="0.001" value="1" required /></label>
+            <button type="submit" id="pump-preview" data-t="pumpPreview">Preview pump run</button>
+          </form>
+        </section>
+        <section id="composer" class="panel">
+          <h2 data-t="researchQuestion">Lab request</h2>
+          <form id="create-form">
+            <label for="goal" data-t="goalPrompt">Describe an experiment or a head movement.</label>
+            <textarea id="goal" required rows="3" maxlength="4000"></textarea>
+            <div class="form-line">
+              <div class="examples">
+                <button type="button" id="example" class="text-button" data-t="useExample">Drying-drop example</button>
+                <button type="button" id="four-pump-cycle" class="text-button" data-t="cyclePreview">Preview four-pump cycle</button>
+                <button type="button" id="move-example" class="text-button" data-t="useMoveExample">Head movement example</button>
+              </div>
+              <button type="submit" class="primary" id="make-plan" data-t="makePlan">Prepare plan</button>
+            </div>
+          </form>
+          <details id="commissioning-tools">
+            <summary data-t="equipmentChecks">Equipment checks</summary>
+            <div class="equipment-actions">
+              <button type="button" id="capture-pair" data-t="registeredPair">Capture registered pair</button>
+              <button type="button" id="rehearsal" data-t="rehearsalPreview">Preview pump-off rehearsal</button>
+            </div>
+          </details>
+          <details id="offline-tools" hidden>
+            <summary data-t="offlineTools">Offline tools</summary>
+            <button type="button" id="fixture" data-t="syntheticButton">Generate synthetic Raman spectrum</button>
+          </details>
+        </section>
+        <div id="run" hidden>
+          <div id="state-line"></div>
+          <section id="question-block" class="panel callout" hidden>
+            <h2 data-t="operatorInput">Operator input</h2>
+            <p id="question-text"></p>
+            <form id="answer-form">
+              <label class="sr" for="answer" data-t="answer">Your answer</label
+              ><input id="answer" required autocomplete="off" /><button class="primary" data-t="sendAnswer">
+                Send answer
+              </button>
+            </form>
+          </section>
+          <section class="panel" id="plan-block" hidden>
+            <div class="section-head">
+              <h2 id="plan-heading">Experiment plan</h2>
+              <span id="rev" class="mini"></span>
+            </div>
+            <div id="plan"></div>
+            <p id="motion-state" class="hint" role="status" hidden></p>
+            <button type="button" id="approve" class="primary" hidden></button>
+            <button type="button" id="refresh-motion" data-t="refreshMotion" hidden>Refresh motion preview</button>
+          </section>
+          <section class="panel evidence" id="evidence-block" hidden>
+            <div class="section-head">
+              <h2 data-t="evidence">Stereo observations</h2>
+              <select id="capture-choice" aria-label="Observation"></select>
+            </div>
+            <div id="evidence"></div>
+          </section>
+          <section class="panel" id="report-block" hidden>
+            <h2 data-t="report">Experiment report</h2>
+            <div id="report"></div>
+          </section>
+          <section class="panel" id="timeline-block">
+            <div class="section-head">
+              <h2 data-t="journal">Run journal</h2>
+              <span id="event-count" class="mini"></span>
+            </div>
+            <ol id="timeline"></ol>
+          </section>
+          <section class="panel assistant">
+            <h2 data-t="assistant">Photonics Assistant</h2>
+            <div id="conversation" aria-live="polite"></div>
+            <form id="chat-form">
+              <label class="sr" for="chat" data-t="message">Ask about this experiment</label
+              ><input id="chat" required maxlength="4000" autocomplete="off" /><button
+                class="primary"
+                data-t="send"
+              >
+                Send
+              </button>
+            </form>
+          </section>
+        </div>
+        <noscript>This workspace needs JavaScript to display current instrument state.</noscript>
+      </main>
+    </div>
+  </body>
+</html>

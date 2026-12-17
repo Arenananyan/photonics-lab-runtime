@@ -1,0 +1,39 @@
+{
+  "pump_1": {
+    "tip_from_nozzle_mm": [-43.0, -10.0, 0.0]
+  },
+  "pump_2": {
+    "tip_from_nozzle_mm": [-43.0, -16.0, 0.0]
+  },
+  "pump_3": {
+    "tip_from_nozzle_mm": [-43.0, -23.0, 0.0]
+  },
+  "pump_4": {
+    "tip_from_nozzle_mm": [-43.0, -30.0, 0.0]
+  },
+  "raman_probe": null,
+  "correction_note": "2026-12-16: reduced commanded printer Y by 1 mm for all four outlets. The measurements below are the original observations.",
+  "measurements": {
+    "pump_1": {
+      "reference_xy_mm": [0.0, 0.0],
+      "reported_position_mm": [43.0, 11.0, 10.0],
+      "stock_nozzle_position_mm": [0.0, 0.0, 0.0],
+      "z_reference": "Nominal zero based on the operator's correction that all four outlets share the same Z."
+    },
+    "pump_2": {
+      "reference_xy_mm": [0.0, 0.0],
+      "reported_position_mm": [43.0, 17.0, 30.0],
+      "z_reference": "Nominal zero based on the operator's observation that the outlet and stock nozzle are at roughly the same height."
+    },
+    "pump_3": {
+      "reference_xy_mm": [0.0, 0.0],
+      "reported_position_mm": [43.0, 24.0, 30.0],
+      "z_reference": "Nominal zero following the same convention as Pump 2."
+    },
+    "pump_4": {
+      "reference_xy_mm": [0.0, 0.0],
+      "reported_position_mm": [43.0, 31.0, 9.0],
+      "z_reference": "Nominal zero following the same convention as Pumps 2 and 3."
+    }
+  }
+}

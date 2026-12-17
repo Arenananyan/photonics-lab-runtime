@@ -1,0 +1,303 @@
+{
+  "description": "Full HD registration for the A4Tech cameras after re-aiming on December 12, 2026. Printer XY follows the four stock-nozzle references. The paper defines local Z zero.",
+  "status": "Bench-tested for the December 12 camera mounting. Absolute nozzle clearance at the sample requires a local height reference.",
+  "source_sha256": "12eecb2129a046de9bb3d9722c5ba67abe948137381c9b6ee58d9924c67c3a00",
+  "lens_source": "vision/replacement-bed-20261203.json",
+  "lens_assignment": "video2 first and video4 second, based on physical view, consistent with lower fitted residuals than reversed assignment. Historical serial-number association unavailable.",
+  "method": "OpenCV iterative solvePnP independently per camera, using saved Full HD intrinsics and distortion and four nozzle-referenced coplanar points.",
+  "capture_printer_xyz_mm": [
+    100.0,
+    222.94,
+    200.0
+  ],
+  "image_size": [
+    1920,
+    1080
+  ],
+  "anchors": [
+    {
+      "mark": "A",
+      "xy_mm": [
+        0.0,
+        0.0
+      ],
+      "first_px": [
+        1197.6,
+        360.1
+      ],
+      "second_px": [
+        1196.8,
+        156.9
+      ]
+    },
+    {
+      "mark": "B",
+      "xy_mm": [
+        200.0,
+        0.0
+      ],
+      "first_px": [
+        756.9,
+        121.0
+      ],
+      "second_px": [
+        695.8,
+        335.0
+      ]
+    },
+    {
+      "mark": "C",
+      "xy_mm": [
+        200.0,
+        200.0
+      ],
+      "first_px": [
+        606.5,
+        795.0
+      ],
+      "second_px": [
+        690.5,
+        913.0
+      ]
+    },
+    {
+      "mark": "D",
+      "xy_mm": [
+        0.0,
+        200.0
+      ],
+      "first_px": [
+        1125.3,
+        916.3
+      ],
+      "second_px": [
+        1258.0,
+        871.5
+      ]
+    }
+  ],
+  "cameras": [
+    {
+      "matrix": [
+        [
+          1599.6491861005097,
+          0.0,
+          923.0349066534283
+        ],
+        [
+          0.0,
+          1595.2645493769,
+          491.9888410374081
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "distortion": [
+        0.1366949545024998,
+        -1.0427728756723313,
+        0.0006835083585217878,
+        0.01199887881097671,
+        0.0
+      ],
+      "rotation": [
+        [
+          -0.7476329728860955,
+          -0.16803567640805162,
+          0.6425021006250389
+        ],
+        [
+          -0.30794488974534473,
+          0.9448815501263382,
+          -0.11121511188043087
+        ],
+        [
+          -0.5884002742463896,
+          -0.2810033232631562,
+          -0.7581703301909379
+        ]
+      ],
+      "translation_mm": [
+        100.23672668840047,
+        -48.225603421927026,
+        590.2859419031462
+      ]
+    },
+    {
+      "matrix": [
+        [
+          1673.73820528729,
+          0.0,
+          1009.6704866989273
+        ],
+        [
+          0.0,
+          1662.2260576212361,
+          450.5328136844478
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "distortion": [
+        0.12307413985058854,
+        -0.9840258435141049,
+        -0.025752817735969675,
+        -0.0004067970196005001,
+        0.0
+      ],
+      "rotation": [
+        [
+          -0.8138205178550335,
+          0.0433694054226408,
+          -0.5794956940232184
+        ],
+        [
+          0.2137641424007763,
+          0.949633474273309,
+          -0.22913130725255523
+        ],
+        [
+          0.5403712206824357,
+          -0.31034715918289124,
+          -0.7821020295621816
+        ]
+      ],
+      "translation_mm": [
+        53.24462966339572,
+        -82.81204729759962,
+        477.79432914959557
+      ]
+    }
+  ],
+  "corner_rms_px_per_view": [
+    0.6026788189168638,
+    1.7235746531124025
+  ],
+  "mark_templates": "replacement-bed-20261212-marks.png",
+  "measured_dome_height_above_paper_mm": 82.0,
+  "dome_height_source": "Prior measured reference cylinder in vision/replacement-bed-20261203.json. Applies only to the same cylinder.",
+  "repeat_capture_check": {
+    "order": [
+      0,
+      1
+    ],
+    "image_shift_px": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ]
+    ],
+    "reversed_order": [
+      1,
+      0
+    ],
+    "capture_utc": "2026-12-12T08:55:33.594842+00:00",
+    "source_sha256": "34fe4db440bbb70d526d7dae50528b834d78401b2daafea9136d4550511af4c6"
+  },
+  "paper_checks": [
+    {
+      "mark": "central ink mark",
+      "view_pixels": [
+        [
+          943.0,
+          487.0
+        ],
+        [
+          908.4,
+          511.7
+        ]
+      ],
+      "triangulated_xyz_mm": [
+        107.11566477980978,
+        83.73577819489977,
+        0.6750808392816587
+      ],
+      "paper_xy_mm_by_view": [
+        [
+          106.74926427487077,
+          84.16222693428094
+        ],
+        [
+          107.8291255518401,
+          82.80310480994339
+        ]
+      ],
+      "cross_view_disagreement_mm": 1.7358897794392432
+    },
+    {
+      "mark": "lower ink stroke",
+      "view_pixels": [
+        [
+          887.2,
+          806.6
+        ],
+        [
+          919.2,
+          843.0
+        ]
+      ],
+      "triangulated_xyz_mm": [
+        107.10960176423875,
+        184.34741766866446,
+        0.1459788165354575
+      ],
+      "paper_xy_mm_by_view": [
+        [
+          107.0324392121899,
+          184.78644559218347
+        ],
+        [
+          107.27577497019217,
+          183.88166967201983
+        ]
+      ],
+      "cross_view_disagreement_mm": 0.936926761721806
+    },
+    {
+      "mark": "dot below lower stroke",
+      "view_pixels": [
+        [
+          879.4,
+          852.0
+        ],
+        [
+          921.0,
+          889.0
+        ]
+      ],
+      "triangulated_xyz_mm": [
+        107.06114846587519,
+        197.65984569273516,
+        0.022232505430735894
+      ],
+      "paper_xy_mm_by_view": [
+        [
+          107.07052456628747,
+          198.11795310175307
+        ],
+        [
+          107.11858969223908,
+          197.2048655477104
+        ]
+      ],
+      "cross_view_disagreement_mm": 0.9143517581764582
+    }
+  ],
+  "paper_check_reference": "Matched ink marks on the surface, excluded from pose fitting. Independent physical XY and raised heights were not measured in this capture.",
+  "source_capture_utc": "2026-12-12T08:54:29.899315+00:00",
+  "raised_target_check": {
+    "reference_dome_height_above_paper_mm": 82.0,
+    "outline_height_above_paper_mm": 82.68868681247417,
+    "manually_matched_dot_height_above_paper_mm": 80.23013548691688,
+    "note": "One placement of the reference cylinder. The automatic apex match was rejected. The black dot was matched separately in the two views."
+  }
+}

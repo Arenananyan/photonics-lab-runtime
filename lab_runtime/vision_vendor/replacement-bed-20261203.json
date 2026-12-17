@@ -1,0 +1,191 @@
+{
+  "source_pair": "2026-12-03T11-24-01.437Z-pair.png",
+  "source_sha256": "ad1ea9ce34dbb59c051f6b6bc7ffc9533c18d60fab4dcaaacf84f66ff67a89a1",
+  "lens_source": "vision/raman-a4tech-20261124.json",
+  "method": "Fixed saved lens parameters rescaled to original Full HD pixel centers. Independent iterative solvePnP fits to the four coplanar marks.",
+  "coordinate_reference": "Operator confirmed the four labeled dots were directly under the stock nozzle at the supplied printer XY coordinates. Z=0 in this model is the surface of the paper.",
+  "capture_printer_xyz_mm": [
+    100.0,
+    222.94,
+    200.0
+  ],
+  "image_size": [
+    1920,
+    1080
+  ],
+  "anchors": [
+    {
+      "mark": "A",
+      "xy_mm": [
+        0.0,
+        0.0
+      ],
+      "first_px": [
+        1078.6538461538462,
+        295.8076923076923
+      ],
+      "second_px": [
+        1394.0232558139535,
+        139.53488372093022
+      ]
+    },
+    {
+      "mark": "B",
+      "xy_mm": [
+        200.0,
+        0.0
+      ],
+      "first_px": [
+        600.0,
+        110.0
+      ],
+      "second_px": [
+        849.2941176470588,
+        218.23529411764707
+      ]
+    },
+    {
+      "mark": "C",
+      "xy_mm": [
+        200.0,
+        200.0
+      ],
+      "first_px": [
+        541.7241379310345,
+        810.2068965517242
+      ],
+      "second_px": [
+        731.3,
+        782.8
+      ]
+    },
+    {
+      "mark": "D",
+      "xy_mm": [
+        0.0,
+        200.0
+      ],
+      "first_px": [
+        1078.388888888889,
+        849.7222222222222
+      ],
+      "second_px": [
+        1297.7777777777778,
+        861.5777777777778
+      ]
+    }
+  ],
+  "cameras": [
+    {
+      "matrix": [
+        [
+          1599.6491861005097,
+          0.0,
+          923.0349066534283
+        ],
+        [
+          0.0,
+          1595.2645493769,
+          491.9888410374081
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "distortion": [
+        0.1366949545024998,
+        -1.0427728756723313,
+        0.0006835083585217878,
+        0.01199887881097671,
+        0.0
+      ],
+      "rotation": [
+        [
+          -0.7520620118527634,
+          -0.024332157776003893,
+          0.6586430569177341
+        ],
+        [
+          -0.1901983144554307,
+          0.9648164049316093,
+          -0.18153210722392368
+        ],
+        [
+          -0.6310525584341505,
+          -0.26179620102822093,
+          -0.7302297019574762
+        ]
+      ],
+      "translation_mm": [
+        56.45993575252737,
+        -72.89688910221284,
+        589.6318724146465
+      ]
+    },
+    {
+      "matrix": [
+        [
+          1673.73820528729,
+          0.0,
+          1009.6704866989273
+        ],
+        [
+          0.0,
+          1662.2260576212361,
+          450.5328136844478
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "distortion": [
+        0.12307413985058854,
+        -0.9840258435141049,
+        -0.025752817735969675,
+        -0.0004067970196005001,
+        0.0
+      ],
+      "rotation": [
+        [
+          -0.8070743513743037,
+          -0.1694941145923507,
+          -0.5655994487906632
+        ],
+        [
+          0.020756753247376886,
+          0.9491762817356961,
+          -0.31405977677032504
+        ],
+        [
+          0.5900848655476384,
+          -0.2652095988250689,
+          -0.7625376844082341
+        ]
+      ],
+      "translation_mm": [
+        106.05766461890016,
+        -85.31132627994413,
+        468.00314929526604
+      ]
+    }
+  ],
+  "corner_rms_px_per_view": [
+    1.602303656612432,
+    1.1619088953077852
+  ],
+  "paper_surface_printer_z_mm": 0.997,
+  "z_reference": {
+    "printer_xy_mm": [110.0, 110.0],
+    "shim_mm": 2.0,
+    "toolhead_z_mm": 2.996910222660667,
+    "gcode_z_mm": 3.007712528350673,
+    "bed_mesh_profile": "default"
+  },
+  "mark_templates": "replacement-bed-20261203-marks.png",
+  "measured_dome_height_above_paper_mm": 82.0,
+  "description": "Replacement-bed registration for the stock-nozzle XY of the red-capped cylinder. Template columns are marks A through D. Rows are first and second camera."
+}

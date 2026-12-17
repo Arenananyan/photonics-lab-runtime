@@ -1,0 +1,15 @@
+{
+  "nozzle_xy_mm": [
+    0,
+    0
+  ],
+  "raman_spot_xy_mm": [
+    48.5,
+    2
+  ],
+  "measurement": "Measured spot at nozzle origin on 2026-12-10: X48 Y1 mm. The effective spot includes the operator correction of 2026-12-16, subtracting an additional 0.5 mm in X and 1 mm in Y from the commanded printer position.",
+  "measured_raman_spot_xy_mm": [
+    48,
+    1
+  ]
+}

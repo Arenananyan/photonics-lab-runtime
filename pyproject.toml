@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photonics-lab-runtime"
+version = "0.1.0"
+description = "An independent, durable experiment service for the PhotonicsAI lab"
+requires-python = ">=3.12"
+dependencies = [
+  "langgraph>=1.2,<2", "fastmcp>=4.2,<5", "fastapi>=0.120,<1", "uvicorn>=0.30,<1",
+  "pyserial>=3.5,<4", "scipy>=1.13", "numpy>=2,<3", "opencv-python-headless>=4.10,<6",
+]
+
+[project.scripts]
+photonics-lab = "lab_runtime.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lab_runtime*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.png", "*.jpg", "*.sh", "*.swift", "LICENSE*", "*.md"]
+lab_runtime = ["static/*", "desk/experiment/*.py", "desk/printer-control/*.py", "desk/printer-control/LICENSE", "desk/vision/*.py", "desk/vision/*.json", "desk/vision/*.png", "desk/profiles/*.json", "desk/webcams/*.*", "desk/webcams/assets/*", "desk/*.sh", "desk/sim/*.py", "desk/sim/*.png"]

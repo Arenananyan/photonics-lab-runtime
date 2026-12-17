@@ -1,0 +1,121 @@
+"""Private in-process MCP transport. The lab service alone owns the device server."""
+
+import asyncio
+import threading
+
+from fastmcp import Client, FastMCP
+
+from .devices import Devices
+
+
+def device_server(owner):
+    server = FastMCP("Photonics lab equipment")
+
+    @server.tool
+    async def status() -> dict:
+        """Read instrument connectivity and available functions."""
+        return await asyncio.to_thread(owner.call, "status", {})
+
+    @server.tool
+    async def permit() -> dict:
+        """Read the cancellation generation for a pending physical step."""
+        return await asyncio.to_thread(owner.call, "permit", {})
+
+    @server.tool
+    async def preview(args: dict) -> dict:
+        """Preview a checked printer route for the requested manual move or slide operation."""
+        return await asyncio.to_thread(owner.call, "preview", args)
+
+    @server.tool
+    async def clear_motion_mesh(plan: dict, run_id: str) -> dict:
+        """Unload active bed compensation to prepare a fresh manual motion preview."""
+        return await asyncio.to_thread(owner.call, "clear_motion_mesh", {"plan": plan, "run_id": run_id})
+
+    @server.tool
+    async def move(
+        plan: dict, leg: str, generation: int, run_id: str | None = None
+    ) -> dict:
+        """Execute exactly one runner-approved leg of a signed device preview."""
+        return await asyncio.to_thread(
+            owner.call,
+            "move",
+            {
+                "plan": plan,
+                "leg": leg,
+                "generation": generation,
+                "run_id": run_id or plan.get("device_run_id"),
+            },
+        )
+
+    @server.tool
+    async def dispense(plan: dict, generation: int, run_id: str | None = None, leg: str | None = None) -> dict:
+        """Execute a bounded board-timed pulse at the verified deposition pose."""
+        return await asyncio.to_thread(
+            owner.call,
+            "dispense",
+            {
+                "plan": plan,
+                "generation": generation,
+                "leg": leg,
+                "run_id": run_id or plan.get("device_run_id"),
+            },
+        )
+
+    @server.tool
+    async def capture(args: dict) -> dict:
+        """Acquire a paired stereo exposure with pose and timing evidence."""
+        return await asyncio.to_thread(owner.call, "capture", args)
+
+    @server.tool
+    async def stop_channel(channel: int) -> dict:
+        """Stop one idle or unreserved Nano channel."""
+        return await asyncio.to_thread(owner.call, "stop_channel", {"channel": channel})
+
+    @server.tool
+    async def all_off() -> dict:
+        """Stop all Nano outputs."""
+        return await asyncio.to_thread(owner.call, "all_off", {})
+
+    @server.tool
+    async def stop_motion() -> dict:
+        """Interrupt physical movement by requesting Klipper emergency shutdown."""
+        return await asyncio.to_thread(owner.call, "stop_motion", {})
+
+    return server
+
+
+class DeviceClient:
+    def __init__(self, mode, data_dir):
+        self.owner = Devices(mode, data_dir)
+        self.server = device_server(self.owner)
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(
+            target=self.loop.run_forever, daemon=True, name="equipment-mcp"
+        )
+        self.thread.start()
+        self.closed = False
+
+    async def _call(self, name, args):
+        # A new lightweight in-memory transport per call permits a pump stop while an
+        # independent movement is awaiting confirmation. All transports share one owner.
+        async with Client(self.server) as client:
+            arguments = {"args": args} if name in {"capture", "preview"} else args
+            result = await client.call_tool(name, arguments)
+            return result.data
+
+    def call(self, name, args=None):
+        if self.closed:
+            raise RuntimeError("Device MCP client closed.")
+        return asyncio.run_coroutine_threadsafe(
+            self._call(name, args or {}), self.loop
+        ).result()
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.owner.close()
+            finally:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+                self.thread.join()
+                self.loop.close()
