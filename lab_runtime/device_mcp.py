@@ -2,9 +2,11 @@
 
 import asyncio
 import threading
+from typing import Literal
 
 from fastmcp import Client, FastMCP
 
+from .cycle import OutletTarget
 from .devices import Devices
 from .manual_motion import ToolTarget
 
@@ -13,9 +15,20 @@ def device_server(owner):
     server = FastMCP("Photonics lab equipment")
 
     @server.tool
-    async def status() -> dict:
+    async def status(refresh: bool = False,
+                     include: list[Literal["printer", "pump", "cameras", "raman"]] | None = None) -> dict:
         """Read instrument connectivity and available functions."""
-        return await asyncio.to_thread(owner.call, "status", {})
+        return await asyncio.to_thread(owner.call, "status", {"refresh": refresh, "include": include})
+
+    @server.tool
+    async def inventory() -> dict:
+        """Enumerate local candidates without sending commands to unassigned devices."""
+        return await asyncio.to_thread(owner.call, "inventory", {})
+
+    @server.tool
+    async def outlet_position(args: OutletTarget) -> dict:
+        """Read the commissioned outlet shift and working height at one site."""
+        return await asyncio.to_thread(owner.call, "outlet_position", args.model_dump())
 
     @server.tool
     async def permit() -> dict:
@@ -68,6 +81,17 @@ def device_server(owner):
         )
 
     @server.tool
+    async def acquire_spectrum(plan: dict, generation: int, run_id: str, leg: str) -> dict:
+        """Read exactly one spectrum for this signed preview and leg."""
+        return await asyncio.to_thread(owner.call, "acquire_spectrum",
+                                       {"plan": plan, "generation": generation, "run_id": run_id, "leg": leg})
+
+    @server.tool
+    async def stop_spectrum() -> dict:
+        """Cancel the current detector permit without interrupting the printer or Nano."""
+        return await asyncio.to_thread(owner.call, "stop_spectrum", {})
+
+    @server.tool
     async def capture(args: dict) -> dict:
         """Acquire a paired stereo exposure with pose and timing evidence."""
         return await asyncio.to_thread(owner.call, "capture", args)
@@ -118,7 +142,7 @@ class DeviceClient:
         # A new lightweight in-memory transport per call permits a pump stop while an
         # independent movement is awaiting confirmation. All transports share one owner.
         async with Client(self.server) as client:
-            arguments = {"args": args} if name in {"capture", "preview", "resolve_tool_coordinates"} else args
+            arguments = {"args": args} if name in {"capture", "preview", "resolve_tool_coordinates", "outlet_position"} else args
             result = await client.call_tool(name, arguments)
             return result.data
 

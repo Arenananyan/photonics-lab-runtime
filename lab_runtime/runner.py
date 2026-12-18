@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from .cycle import CycleSpeeds, droplet_recipe, normalized_droplet_settings, normalized_steps
+from .cycle import CycleSpeeds, SpectrumSettings, droplet_recipe, normalized_droplet_settings, normalized_steps
 from .hardware.pump import pulse_duration_ms
 from .manual_motion import parse_manual_motion, parse_pump_target, parse_raman_target
 from .locking import open_lock
@@ -20,7 +20,7 @@ from .store import Store
 from .tracking import assess_observation
 
 TERMINAL = {"completed", "stopped"}
-PHYSICAL = {"cycle_move", "approach", "dispense", "return", "retarget", "inspection_return", "manual_move"}
+PHYSICAL = {"acquire_spectrum", "cycle_move", "approach", "dispense", "return", "retarget", "inspection_return", "manual_move"}
 CYCLE_PROTOCOLS = {"four_pump_cycle", "custom_cycle"}
 SCENARIOS = {"drying", "fast", "stable", "glare", "offset"}
 CAPS = [
@@ -32,8 +32,12 @@ CAPS = [
 ]
 
 
+def reserves_equipment(run):
+    return run["status"] not in TERMINAL or bool(run.get("ticket") or run.get("uncertain"))
+
+
 def can_delete_chat(run):
-    return run["status"] in TERMINAL and not run.get("ticket") and not run.get("uncertain")
+    return not reserves_equipment(run)
 
 
 def commissioned_channel(mode):
@@ -261,10 +265,10 @@ class Runner:
                     "Instrument controls are using the lab. Return to instrument controls "
                     "or end the instrument session to start a new experiment."
                 )
-            if existing["status"] not in TERMINAL or existing.get("ticket") or existing.get("uncertain"):
+            if reserves_equipment(existing):
                 raise ValueError("The lab is reserved. Finish or stop the active experiment before starting another.")
 
-    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None):
+    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None, spectrum_settings=None):
         goal = str(goal or "").strip()
         if (
             not goal
@@ -316,6 +320,8 @@ class Runner:
             run.update(stage="workbench", status="desk_open", next_due=None)
         if protocol == "manual_pump":
             run["pump_request"] = pump_request
+        if protocol == "spectrum":
+            run["spectrum_settings"] = SpectrumSettings.model_validate(spectrum_settings).model_dump(exclude_none=True)
         if protocol == "custom_cycle":
             run["cycle_steps"] = normalized_steps(steps)
         if droplet_settings is not None:
@@ -375,7 +381,7 @@ class Runner:
                         "Open the current plan and approve its exact revision."
                     )
                 if r["plan"].get("blockers"):
-                    raise ValueError("Resolve the cycle blockers and refresh the preview before approval.")
+                    raise ValueError("Resolve the blockers and refresh the preview before approval.")
                 if r["plan"].get("purpose") == "manual_pump" and not r["plan"].get("pump_enabled"):
                     raise ValueError("Manual pump control is disabled on this service.")
                 if r["plan"].get("purpose") == "manual_move" and not r["plan"].get("motion_enabled"):
@@ -390,10 +396,10 @@ class Runner:
                     raise ValueError("Open the current mesh-blocked motion preview.")
                 r.update(status="planning", stage="prepare_motion", next_due=self.clock())
             elif action in ("refresh_motion", "edit_motion"):
-                if (r.get("protocol") not in (*CYCLE_PROTOCOLS, "manual_move", "detect_glass", "detect_drops") or r.get("ticket") or r.get("uncertain")
+                if (r.get("protocol") not in (*CYCLE_PROTOCOLS, "spectrum", "manual_move", "detect_glass", "detect_drops") or r.get("ticket") or r.get("uncertain")
                     or r.get("approved_revision") is not None
                     or status not in ("awaiting_approval", "question", "blocked")):
-                    raise ValueError("Only an unapproved motion or cycle preview can be revised.")
+                    raise ValueError("Only an unapproved motion, cycle or spectrum preview can be revised.")
                 if action == "edit_motion":
                     if r.get("protocol") != "manual_move":
                         raise ValueError("This route is for a registered camera capture.")
@@ -514,7 +520,7 @@ class Runner:
         return self.store.snapshot(rid)
 
     def interrupt(self, rid, stage):
-        names = ["all_off"] if stage == "dispense" else ["stop_motion", "all_off"]
+        names = {"dispense": ["all_off"], "acquire_spectrum": ["stop_spectrum"]}.get(stage, ["stop_motion", "all_off"])
         for name in names:
             try:
                 reply = self.devices.call(name, {})
@@ -573,7 +579,7 @@ class Runner:
                     return False
                 if initial_run is not None and (
                     (r["id"], r["stage"], r["status"]) != (initial_run, "plan", "planning")
-                    or r["protocol"] not in ("custom_cycle", "manual_move", "capture_camera_pair")
+                    or r["protocol"] not in ("custom_cycle", "manual_move", "capture_camera_pair", "spectrum")
                 ):
                     return False
                 stage = r["stage"]
@@ -653,6 +659,11 @@ class Runner:
             return {"status": "completed", "next_due": None,
                     "observations": [{**pair, "kind": "observation"}],
                     "report": {"mode": self.mode, "observations": 1, "summary": "Captured a camera pair."}}, pair
+        if stage == "plan" and r["protocol"] == "spectrum":
+            plan = self.devices.call("preview", {"purpose": "spectrum", "run_id": rid,
+                                                 "settings": r["spectrum_settings"]})
+            return {"plan": plan, "stage": "acquire_spectrum", "status": "awaiting_approval",
+                    "revision": r["revision"] + 1}, plan
         if stage == "plan" and r["protocol"] in CYCLE_PROTOCOLS:
             request = {"purpose": r["protocol"], "run_id": rid, **preview_options}
             if r["protocol"] == "custom_cycle":
@@ -828,6 +839,12 @@ class Runner:
             }, updated
         if r["approved_revision"] != r["revision"]:
             raise ValueError("The current revision requires operator approval.")
+        if r["protocol"] == "spectrum" and stage == "acquire_spectrum":
+            reply = self.devices.call("acquire_spectrum", {"run_id": rid, "plan": plan, "leg": "stationary",
+                                                            "generation": r["ticket"]["generation"]})
+            return {"status": "completed", "next_due": None, "observations": [reply],
+                    "report": {"mode": self.mode, "summary": "Synthetic spectrum recorded." if reply["synthetic"]
+                               else "Detector spectrum recorded.", "artifact": reply["csv"]}}, reply
         if r["protocol"] in CYCLE_PROTOCOLS:
             index = r["cycle_index"]
             route = plan["routes"][index]
@@ -840,10 +857,15 @@ class Runner:
                     return {"stage": "dispense", "next_due": self.clock()}, reply
                 if route.get("capture_after_arrival"):
                     return {"stage": "cycle_capture", "next_due": self.clock()}, reply
+                if route.get("spectrum_after_arrival"):
+                    return {"stage": "acquire_spectrum", "next_due": self.clock()}, reply
             elif stage == "dispense" and route.get("dose_after_arrival"):
                 reply = self.devices.call("dispense", params)
                 if not reply.get("acknowledged"):
                     raise ValueError("Timed pulse completion was not confirmed.")
+            elif stage == "acquire_spectrum" and route.get("spectrum_after_arrival"):
+                reply = self.devices.call("acquire_spectrum", params)
+                patch["observations"] = [*r["observations"], {**reply, "leg": route["leg"]}]
             elif stage == "cycle_capture" and route.get("capture_after_arrival"):
                 reply = self.devices.call("capture", {**params, "kind": "observation",
                                           "index": index, "now": self.clock()})

@@ -33,8 +33,13 @@ DropletRims = Annotated[list[DropletRim], Field(max_length=64)]
 def _read_raw_pair(runner, run_id, capture_id):
     run = runner.store.get(run_id)
     observation = next((o for o in run["observations"] if o.get("capture_id") == capture_id), None)
-    if not observation or run.get("protocol") != "capture_camera_pair" or run["status"] != "completed":
-        raise ValueError("Select a completed raw pair from capture_camera_pair or set_camera_exposure.")
+    cycle_pair = (run.get("protocol") == "custom_cycle" and observation
+                  and run.get("approved_revision") == run.get("revision") and run.get("revision")
+                  and any(route.get("action") == "camera_pair" and route.get("leg") == observation.get("leg")
+                          and route.get("camera_ids") == observation.get("camera_ids")
+                          for route in (run.get("plan") or {}).get("routes", [])))
+    if not observation or run["status"] != "completed" or not (run.get("protocol") == "capture_camera_pair" or cycle_pair):
+        raise ValueError("Select a completed raw pair from capture_camera_pair, set_camera_exposure or a camera_pair step.")
     relative = Path("runs", run_id, "captures", capture_id)
     root = runner.root.resolve()
     directory = root / relative
@@ -66,10 +71,14 @@ def _read_raw_pair(runner, run_id, capture_id):
     return evidence, frames
 
 
+def target_profile_path(root):
+    return Path(os.getenv("LAB_TARGET_BED_PROFILE") or root / "target-calibration" / "bed-plane.json")
+
+
 def measure_saved_targets(runner, run_id, capture_id, corners, rims):
     evidence, images = _read_raw_pair(runner, run_id, capture_id)
-    path = os.getenv("LAB_TARGET_BED_PROFILE") or runner.root / "target-calibration" / "bed-plane.json"
-    if not Path(path).is_file():
+    path = target_profile_path(runner.root)
+    if not path.is_file():
         raise ValueError("Install this lab's bed-plane.json and its mark templates in target-calibration, "
                          "or set LAB_TARGET_BED_PROFILE on the service.")
     registration = register_target_pair(images, evidence["camera_ids"], path)

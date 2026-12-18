@@ -189,14 +189,21 @@ test(
     const python = process.env.LAB_TEST_PYTHON || path.join(root, ".venv", "bin", "python");
     const child = spawn(
       python,
-      ["-u", "-m", "lab_runtime", "--mode", "simulation", "--scientist", "replay", "--port", "0", "--data", data],
+      ["-u", "-m", "lab_runtime", "--with-dashboard", "--mode", "simulation", "--scientist", "replay", "--port", "0", "--data", data],
       { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
     );
     const exited = new Promise((resolve) => child.on("exit", resolve));
     t.after(async () => {
-      child.kill("SIGTERM");
+      // A Windows venv starts the interpreter as a child of its launcher.
+      // Both must release SQLite before the temporary directory is removed.
+      if (process.platform === "win32" && child.exitCode == null && child.pid) {
+        await runProcess("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {windowsHide:true})
+          .catch(() => child.kill("SIGTERM"));
+      } else {
+        child.kill("SIGTERM");
+      }
       await exited;
-      fs.rmSync(data, { recursive: true, force: true });
+      fs.rmSync(data, { recursive: true, force: true, maxRetries: 8, retryDelay: 75 });
     });
     const url = await new Promise((resolve, reject) => {
       let logs = "";

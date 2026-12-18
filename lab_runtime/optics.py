@@ -400,6 +400,7 @@ class Camera:
         self.data_dir = Path(data_dir)
         self.pose_reader = pose_reader
         self.lock = threading.Lock()
+        self._inventory_lock = threading.Lock()
         self._inventory_until = 0.0
         self._inventory = {}
 
@@ -443,7 +444,7 @@ class Camera:
                         "message": "Camera exposure control is available on Windows and in simulation."}
             return {**status, "mode": self.mode, "camera_ids": ids, "selected_targets": targets}
 
-    def status(self):
+    def status(self, *, refresh=False):
         if self.mode == "simulation":
             return {
                 "connected": True,
@@ -453,8 +454,9 @@ class Camera:
             }
         ids = camera_ids()
         if platform.system() == "Windows":
-            with self.lock:
-                if time.monotonic() >= self._inventory_until:
+            # PnP inventory never opens a camera. A capture can take up to 90 seconds.
+            with self._inventory_lock:
+                if refresh or time.monotonic() >= self._inventory_until:
                     try:
                         self._inventory = {"available": windows_cameras()}
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -715,7 +717,7 @@ class Camera:
                 "pose_before": before,
                 "pose_after": after,
                 "images": [
-                    str((directory / f"camera-{i}.png").relative_to(self.data_dir))
+                    (directory / f"camera-{i}.png").relative_to(self.data_dir).as_posix()
                     for i in (1, 2)
                 ],
             }

@@ -48,12 +48,15 @@ def list_cameras():
     return cameras
 
 
+def supported_external_camera(camera):
+    return (camera["kind"] == "external" and camera["name"] == "A4tech FHD 1080P PC Camera"
+            and camera["id"].upper().startswith("USB\\VID_09DA&PID_2695&MI_00\\"))
+
+
 def assigned_pair_present(cameras, ids):
     if len(ids) != 2 or ids[0].casefold() == ids[1].casefold():
         return False
-    available = {camera["id"].casefold() for camera in cameras
-                 if camera["kind"] == "external" and camera["name"] == "A4tech FHD 1080P PC Camera"
-                 and camera["id"].upper().startswith("USB\\VID_09DA&PID_2695&MI_00\\")}
+    available = {camera["id"].casefold() for camera in cameras if supported_external_camera(camera)}
     return all(identity.casefold() in available for identity in ids)
 
 

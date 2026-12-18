@@ -12,11 +12,13 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .connections import camera_profile_state, discover_equipment
 from .cycle import CycleSpeeds, droplet_recipe, normalized_droplet_settings, normalized_steps, site_heights
-from .hardware import pump
-from .hardware.avantes import spectrometer_status
+from .hardware import avasoft, pump
+from . import spectra
 from .hardware.creality_status import read_status as creality_status
 from .locking import open_lock
 from .hardware.nano import Nano, capabilities
@@ -31,6 +33,7 @@ from .hardware.printer_policy import (
     number,
     plan_absolute,
     same_position,
+    travel_limits,
 )
 from .manual_motion import ToolTarget, tool_printer_xyz
 from .optics import CAPTURE_POSE, Camera, calibration_revision
@@ -216,6 +219,7 @@ class Devices:
             raise ValueError("Device plan signing key is unavailable.")
         self.owner = None
         self.lock = threading.Lock()
+        self.status_lock = threading.Lock()
         self.fresh = {}
         self.nano = Nano()
         self.desk_reserved = False
@@ -285,6 +289,15 @@ class Devices:
         if not isinstance(offset, list) or len(offset) != 2:
             raise ValueError("Expected a calibrated XY outlet offset.")
         return [number(n, "Outlet offset") for n in offset]
+
+    def _outlet_position(self, channel, xy, profile, heights_by_site):
+        offset = self._outlet_offset(channel, profile)
+        printer_xy = [xy[0] - offset[0], xy[1] - offset[1]]
+        if self.mode == "simulation":
+            return printer_xy, 20.0
+        key = str(channel)
+        z = heights_by_site.get(tuple(xy), {}).get(key, profile.get("pump_working_z_mm", {}).get(key))
+        return printer_xy, None if z is None else number(z, "Verified deposition Z")
 
     def _configuration(self, channel):
         profile = self._device_profile(require_deposition=True)
@@ -372,6 +385,8 @@ class Devices:
             fields += ("motion", "printer_host", "motion_enabled", "preview_blocker")
             if plan["motion"]["frame"] in ("raman_absolute", "pump_absolute"):
                 fields += ("calibration_revision",)
+        elif plan["purpose"] == "spectrum":
+            fields += ("settings", "blockers")
         elif plan["purpose"] == "manual_pump":
             fields += ("pump_port", "pump_enabled")
         else:
@@ -414,6 +429,11 @@ class Devices:
             if plan["blockers"] or blockers or revision != plan["calibration_revision"]:
                 raise ValueError("Cycle configuration changed or is locked. Refresh the route before approval.")
             return
+        if plan["purpose"] == "spectrum":
+            settings, blockers = spectra.resolve_settings(plan["settings"], spectra.instrument_status(self.mode, refresh=True))
+            if plan["blockers"] or blockers or settings != plan["settings"]:
+                raise ValueError("The approved detector is unavailable. Refresh the spectrum preview.")
+            return
         if plan["purpose"] == "manual_pump":
             if plan["pump_port"] != os.getenv("LAB_PUMP_PORT"):
                 raise ValueError("Pump port changed. Preview the pulse again.")
@@ -449,8 +469,17 @@ class Devices:
             if (not route or not route.get("capture_after_arrival") or args.get("kind") != "observation"
                     or args.get("source_pair") or args.get("run_id") != plan["device_run_id"]):
                 raise ValueError("Capture must match the approved camera step.")
-            if not same_position(_state_pose(self._state())["capture_pose"], route["end"]):
+            before = _state_pose(self._state())
+            if not same_position(before["capture_pose"], route["end"]):
                 raise ValueError("Printer is not at the approved camera pose.")
+            if route["action"] == "camera_pair":
+                self._authorized(args.get("generation"))
+                pair = self.camera.capture_raw_pair({"run_id": args["run_id"]})
+                after = _state_pose(self._state())
+                if (pair["camera_ids"] != route["camera_ids"] or not same_position(after["capture_pose"], route["end"])
+                        or before["motion_time"] != after["motion_time"]):
+                    raise ValueError("Camera assignment or printer pose changed during the paired capture.")
+                return {**pair, "pose_before": before, "pose_after": after}
             target_xy = next((s["target_xy"] for s in reversed(plan["steps"][:route["step_index"]])
                               if s["action"] in ("pump", "droplet")), None)
         if args.get("source_pair"):
@@ -732,7 +761,19 @@ class Devices:
                 camera_ready = False
             if not camera_ready:
                 blockers.append("cycleCameraUnavailable")
-        raman = any(s.get("tool") == "raman" for s in steps)
+        pair_ids = None
+        if any(s["action"] == "camera_pair" for s in steps):
+            try:
+                camera = self.camera.status(refresh=True)
+                if camera.get("raw_capture_available"):
+                    pair_ids = camera["camera_ids"]
+            except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                pass
+            if not pair_ids:
+                blockers.append("cycleRawPairUnavailable")
+        detector = (spectra.instrument_status(self.mode, refresh=True)
+                    if any(s["action"] == "spectrum" for s in steps) else None)
+        raman = detector is not None or any(s.get("tool") == "raman" for s in steps)
         raman_offset, raman_revision = self._raman_offset() if raman else (None, None)
         stops = []
         for index, step in enumerate(steps):
@@ -753,32 +794,31 @@ class Devices:
                         blockers.append("cyclePulseUnsupported")
                     if power != 100:
                         blockers.append("cyclePulseUnsupported")
-                offset = self._outlet_offset(channel, profile)
                 xy = step["target_xy"]
-                z = 20.0
-                if self.mode == "hardware":
-                    key = str(channel)
-                    z = heights_by_site.get(tuple(xy), {}).get(key, profile.get("pump_working_z_mm", {}).get(key))
-                stop["printer_xy"] = [xy[0] - offset[0], xy[1] - offset[1]]
+                stop["printer_xy"], z = self._outlet_position(channel, xy, profile, heights_by_site)
                 if z is None:
                     blockers.append("cycleWorkingZ")
-                else:
-                    z = number(z, "Verified deposition Z")
-                    if "target_z_mm" in step and step["target_z_mm"] != z:
-                        raise ValueError(f"Pump {channel} must use its calibrated working Z ({z:g} mm).")
+                elif "target_z_mm" in step and step["target_z_mm"] != z:
+                    raise ValueError(f"Pump {channel} must use its calibrated working Z ({z:g} mm).")
                 stop["end"] = [*stop["printer_xy"], z] if z is not None else None
                 stop["tool_target"] = [*xy, z]
                 stop["dose_after_arrival"] = {"channel": channel, "power_pct": power,
                                               "seconds": seconds, "firmware": firmware}
                 if action == "droplet":
                     stop["dose_after_arrival"]["requested_droplets"] = 1
-            elif action == "move":
+            elif action in ("move", "spectrum"):
                 xyz = step["target_xyz"]
                 stop["tool_target"] = xyz
                 stop["end"] = (tool_printer_xyz(dict(zip("xyz", xyz)), raman_offset)
-                               if step["tool"] == "raman" else xyz)
-            elif action == "capture":
+                               if action == "spectrum" or step["tool"] == "raman" else xyz)
+                if action == "spectrum":
+                    request = {k: v for k, v in step.items() if k not in ("action", "target_xyz")}
+                    stop["spectrum_after_arrival"], issues = spectra.resolve_settings(request, detector)
+                    blockers.extend(issues)
+            elif action in ("capture", "camera_pair"):
                 stop.update(end=list(CAPTURE_POSE), capture_after_arrival=True)
+                if action == "camera_pair":
+                    stop["camera_ids"] = pair_ids
             else:
                 stop["end"] = [100, 222, 200]
             stops.append(stop)
@@ -831,6 +871,11 @@ class Devices:
             settings = normalized_droplet_settings(settings)
             args = {**args, "droplet_settings": settings}
         speeds = CycleSpeeds.model_validate(args["speeds"]).model_dump() if "speeds" in args else None
+        if purpose == "spectrum":
+            settings, blockers = spectra.resolve_settings(args["settings"], spectra.instrument_status(self.mode, refresh=True))
+            return self._signed({"purpose": purpose, "mode": self.mode, "device_run_id": args["run_id"],
+                                 "nonce": secrets.token_hex(12), "routes": [], "dose": None,
+                                 "settings": settings, "blockers": blockers}, None)
         if purpose == "custom_cycle":
             return self._preview_custom_cycle(args["run_id"], args.get("steps"), speeds, settings)
         if purpose == "four_pump_cycle":
@@ -935,6 +980,32 @@ class Devices:
         with self.nano.lock:
             if type(generation) is not int or generation != self.generation:
                 raise ValueError("The physical command was cancelled before dispatch.")
+
+    def _acquire_spectrum(self, plan, leg, generation):
+        self._authorized(generation)
+        self._validate(plan)
+        before = None
+        if plan["purpose"] == "spectrum" and leg == "stationary":
+            settings = plan["settings"]
+        elif plan["purpose"] == "custom_cycle":
+            route = next((r for r in plan["routes"] if r["leg"] == leg), None)
+            if not route or not route.get("spectrum_after_arrival"):
+                raise ValueError("Acquisition must match a reviewed spectrum step.")
+            before = _state_pose(self._state())
+            if not same_position(before["capture_pose"], route["end"]):
+                raise ValueError("Printer is not at the approved Raman position.")
+            settings = route["spectrum_after_arrival"]
+        else:
+            raise ValueError("No approved spectrum request.")
+        result = spectra.record(self.data_dir, plan["device_run_id"], self.mode, settings,
+                                lambda: self._authorized(generation))
+        if before is not None:
+            after = _state_pose(self._state())
+            if (not same_position(after["capture_pose"], route["end"])
+                    or before["motion_time"] != after["motion_time"]):
+                raise ValueError("Printer pose changed during acquisition.")
+            result.update(pose_before=before, pose_after=after, tool_target=route["tool_target"])
+        return result
 
     def _reference_marker(self, plan):
         return (
@@ -1050,7 +1121,7 @@ class Devices:
             result = {"acknowledged": True}
         return {**result, "dose": dose, "mode": self.mode}
 
-    def status(self):
+    def status(self, *, refresh=False, include=None):
         def observe(func):
             try:
                 return func()
@@ -1061,44 +1132,82 @@ class Devices:
                 OSError,
                 RuntimeError,
                 KeyError,
+                TypeError,
                 subprocess.SubprocessError,
                 pump.PumpError,
             ) as error:
                 return {"connected": False, "error": str(error)}
 
-        def printer():
+        def printer_state():
             state = self._state()
-            return {
+            stage = {
                 "connected": True,
                 "pose": state["motion_report"]["live_position"][:3],
                 "state": state["webhooks"]["state"],
                 "homed_axes": state["toolhead"]["homed_axes"],
-                "motion_enabled": self._motion_enabled(),
             }
+            try:
+                stage["travel_limits"] = travel_limits(state)
+                check_state(state, stationary=True, z_offset=fixed_z_offset(state))
+                if mesh_active(state.get("bed_mesh")):
+                    stage["motion_issue"] = "mesh"
+            except ValueError as error:
+                stage.update(motion_issue="state", motion_detail=str(error))
+            try:
+                pose = _state_pose(state)
+                stage["at_capture_pose"] = (pose["motion_time"] is not None
+                                            and same_position(pose["capture_pose"], CAPTURE_POSE))
+            except (KeyError, TypeError, ValueError):
+                stage["at_capture_pose"] = False
+            return stage
 
-        board, stage, cameras = (
-            observe(self._pump_status),
-            observe(printer),
-            observe(self.camera.status),
-        )
-        spectrometer = {"available": False}
-        if self.mode == "hardware":
-            if not stage.get("connected") and os.environ.get("SSH_HOST"):
-                stage["telemetry"] = creality_status(os.environ["SSH_HOST"])
-            if os.name == "nt":
-                spectrometer.update(spectrometer_status())
+        def printer():
+            stage = observe(printer_state)
+            stage["motion_enabled"] = self._motion_enabled()
+            if self.mode == "hardware":
+                host = os.environ.get("SSH_HOST")
+                stage["host_configured"] = bool(host)
+                if not stage.get("connected") and host:
+                    stage["telemetry"] = creality_status(host)
+            return stage
+
+        def board():
+            result = observe(self._pump_status)
+            result["manual_enabled"] = self.manual_pump_enabled()
+            result["dispense_enabled"] = self.mode == "simulation" or os.getenv("LAB_ALLOW_DISPENSE") == "1"
+            if self.mode == "hardware":
+                result["configured_port"] = os.getenv("LAB_PUMP_PORT") or None
+            return result
+
+        def cameras():
+            result = self.camera.status(refresh=refresh)
+            result["target_profile"] = camera_profile_state(self.mode, self.data_dir, result.get("camera_ids"))
+            return result
+
+        def spectrometer():
+            return {**spectra.instrument_status(self.mode, refresh=refresh),
+                    "avasoft8": avasoft.application_status(self.mode)}
+
+        probes = {"printer": printer, "pump": board, "cameras": cameras, "raman": spectrometer}
+        names = list(probes) if include is None else list(dict.fromkeys(include))
+        # Slow SSH timeouts and the Nano's initial handshake are independent. Only
+        # serialize status batches, never hold the motion or emergency stop lock.
+        if self.mode == "hardware" and len(names) > 1:
+            with self.status_lock, ThreadPoolExecutor(max_workers=len(names)) as pool:
+                results = dict(zip(names, pool.map(observe, (probes[name] for name in names))))
+        else:
+            results = {name: observe(probes[name]) for name in names}
         return {
             "mode": self.mode,
-            "printer": stage,
-            "pump": {**board, "manual_enabled": self.manual_pump_enabled()},
-            "cameras": cameras,
-            "raman": spectrometer,
+            **results,
             "capabilities": [
                 s
                 for s, present in (
-                    ("camera.capture", cameras.get("connected")),
-                    ("printer.move", stage.get("connected")),
-                    ("pump.dispense", board.get("connected")),
+                    ("camera.capture", results.get("cameras", {}).get("connected")),
+                    ("detector.spectrum", results.get("raman", {}).get("acquisition_available")),
+                    ("camera.raw_pair", results.get("cameras", {}).get("raw_capture_available")),
+                    ("printer.move", results.get("printer", {}).get("connected")),
+                    ("pump.dispense", results.get("pump", {}).get("connected")),
                 )
                 if present
             ],
@@ -1108,7 +1217,16 @@ class Devices:
         if name == "resolve_tool_coordinates":
             return self._resolve_tool_coordinates(args)
         if name == "status":
-            return self.status()
+            return self.status(**args)
+        if name == "inventory":
+            return discover_equipment(self.mode, self.camera)
+        if name == "outlet_position":
+            try:
+                profile = self._device_profile()
+                xy, z = self._outlet_position(args["channel"], args["target_xy"], profile, site_heights(profile))
+            except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                return {"error": "invalid_profile"}
+            return {"printer_xy_mm": xy, "working_z_mm": z}
         if name == "stop_channel":
             channel = args.get("channel")
             if type(channel) is not int or channel not in pump.CHANNELS:
@@ -1122,9 +1240,12 @@ class Devices:
         if name == "permit":
             with self.nano.lock:
                 return {"generation": self.generation}
-        if name in {"all_off", "stop_motion"}:
+        if name in {"all_off", "stop_motion", "stop_spectrum"}:
             with self.nano.lock:
                 self.generation += 1
+                if name == "stop_spectrum":
+                    # The SDK must be stopped by the polling thread, before AVS_Done.
+                    return {"mode": self.mode, "cancel_requested": True}
                 if name == "all_off":
                     result = (
                         self.nano.off()
@@ -1153,6 +1274,8 @@ class Devices:
                         raise ValueError("Save the current bed mesh at the printer before unloading it.")
                     checked(self._printer(), {"action": "mesh-clear"})
                 return {"previous_profile": profile, "mesh_active": False}
+            if name == "acquire_spectrum":
+                return self._acquire_spectrum(args["plan"], args["leg"], args.get("generation"))
             if name == "capture_raw_pair":
                 return self.camera.capture_raw_pair(args)
             if name == "camera_exposure_status":

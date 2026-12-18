@@ -46,6 +46,6 @@ class AvantesDiscovery(unittest.TestCase):
             clock.return_value = 6
             result = avantes.spectrometer_status()
             self.assertTrue(result["connected"])
-            self.assertFalse(result["acquisition_available"])
+            self.assertTrue(result["acquisition_available"])
             self.assertEqual(result["devices"], [device])
             self.assertNotIn("error", result)

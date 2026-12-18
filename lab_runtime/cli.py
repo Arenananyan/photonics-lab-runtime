@@ -19,6 +19,11 @@ def main():
     )
     parser.add_argument("--scientist", choices=["codex", "replay"], default="codex")
     parser.add_argument("--port", type=int, default=8874)
+    interface = parser.add_mutually_exclusive_group()
+    interface.add_argument("--mcp-only", dest="mcp_only", action="store_true", default=True,
+                           help="Serve only the local MCP endpoint for Codex chat (default).")
+    interface.add_argument("--with-dashboard", dest="mcp_only", action="store_false",
+                           help="Also enable the legacy browser interface and its local REST API.")
     parser.add_argument("--data", type=Path, default=None)
     args = parser.parse_args()
     if args.mode == "hardware" and args.scientist == "replay":
@@ -45,7 +50,7 @@ def main():
     except BaseException:
         devices.close()
         raise
-    uvicorn.run(app_for(runner), host="127.0.0.1", port=args.port, access_log=False)
+    uvicorn.run(app_for(runner, mcp_only=args.mcp_only), host="127.0.0.1", port=args.port, access_log=False)
 
 
 if __name__ == "__main__":

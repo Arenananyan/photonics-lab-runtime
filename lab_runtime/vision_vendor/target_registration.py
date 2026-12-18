@@ -21,7 +21,7 @@ def _quad(anchors, key):
     return points
 
 
-def _load_profile(profile_path):
+def load_target_profile(profile_path):
     if not profile_path:
         raise ValueError("Configure the local A–D target bed profile.")
     try:
@@ -72,7 +72,7 @@ def _observed_point(gray, template, expected, label):
 
 def register_target_pair(images, camera_ids, profile_path):
     """Return fresh pixel-to-bed homographies in capture order and all eight observed marks."""
-    ids, world, expected, tiles, revision = _load_profile(profile_path)
+    ids, world, expected, tiles, revision = load_target_profile(profile_path)
     if list(camera_ids or []) != ids:
         raise ValueError("The target calibration camera identities or order differ from this capture.")
     if len(images) != 2 or any(not isinstance(im, np.ndarray) or im.dtype != np.uint8 or

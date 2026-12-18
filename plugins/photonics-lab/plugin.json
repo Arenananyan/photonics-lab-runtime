@@ -1,14 +1,14 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "photonics-lab",
-  "version": "0.6.0",
-  "description": "Plan, review and approve experiments on the local PhotonicsAI lab runtime.",
+  "version": "0.7.0",
+  "description": "Check instruments, view camera photos, preview and approve printer and pump sequences, and read AvaSpec spectra and AvaSoft 8 recordings in Codex chat.",
   "author": { "name": "PhotonicsAI" },
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Photonics Lab",
-        "shortDescription": "Plan and review lab runs",
+        "shortDescription": "Control the lab in chat",
         "defaultPrompt": "Help me plan an experiment on the local PhotonicsAI lab."
       }
     }

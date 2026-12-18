@@ -23,4 +23,4 @@ include = ["lab_runtime*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.png", "*.jpg", "*.sh", "*.ps1", "*.swift", "LICENSE*", "*.md"]
-lab_runtime = ["static/*", "desk/experiment/*.py", "desk/printer-control/*.py", "desk/printer-control/LICENSE", "desk/vision/*.py", "desk/vision/*.json", "desk/vision/*.png", "desk/profiles/*.json", "desk/webcams/*.*", "desk/webcams/assets/*", "desk/*.sh", "desk/sim/*.py", "desk/sim/*.png"]
+lab_runtime = ["mcp_ui/*", "static/*", "desk/experiment/*.py", "desk/printer-control/*.py", "desk/printer-control/LICENSE", "desk/vision/*.py", "desk/vision/*.json", "desk/vision/*.png", "desk/profiles/*.json", "desk/webcams/*.*", "desk/webcams/assets/*", "desk/*.sh", "desk/sim/*.py", "desk/sim/*.png"]

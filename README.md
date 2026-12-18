@@ -1,6 +1,6 @@
 # PhotonicsAI Autonomous Lab
 
-A Mac-owned experiment service shared by the bilingual operator website and Codex. The first experiment follows the visible footprint of a single drying drop. A Scientist proposes an observation strategy and limits, then chooses when to sample, ask a question, or finish. The service stores images, measurements, decisions, and approvals independently of the browser.
+Control the local lab from Codex chat in English or Armenian. One MCP server coordinates two cameras, a printer-based XYZ stage, four pump outlets on one Arduino Nano, and an AvaSpec detector. Review the route and instrument settings in chat, then approve that exact revision once. A local worker runs the approved steps and saves evidence after the chat closes.
 
 ## Project co-authors
 
@@ -8,62 +8,57 @@ A Mac-owned experiment service shared by the bilingual operator website and Code
 
 ## Run the simulation
 
-Use Python 3.12 or newer and a signed-in Codex CLI. On the lab Mac:
+Use Python 3.12 or newer on the same computer as Codex. These PowerShell commands start an offline replay with synthetic equipment.
 
-```sh
-cd '/Users/aren/Downloads/PhotonicsAI Lab/photonics-lab-runtime'
-python3.13 -m venv .venv
-.venv/bin/python -m pip install -e .
-.venv/bin/python -m lab_runtime
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -e .
+.\.venv\Scripts\python -m lab_runtime --mcp-only --mode simulation --scientist replay --port 8876 --data .lab-data/desktop-simulation
 ```
 
-Open **http://127.0.0.1:8874/**. Choose the drying-drop example or enter a scientific goal. The preview shows the pump channel, power, duration, approach and return routes, and observation budget. Approve that revision. You can close the tab and inspect the same experiment later. The report includes the time interval in which deposition was observed, usable footprint estimates, uncertainty, and a downloadable CSV. Simulation results are labeled throughout.
+On macOS or Linux use `python3` and `.venv/bin/python`. Keep the service running. Only one service can listen on port 8876. Use separate data directories for hardware and simulation. For adaptive experiments with a signed-in Codex CLI, omit `--scientist replay`.
 
-The default Scientist uses the locally signed-in Codex CLI. To run reproducible offline tests or demos with a deterministic Scientist, use a separate data directory:
+## Use the lab in Codex desktop chat
 
-```sh
-.venv/bin/python -m lab_runtime --scientist replay --port 8875 --data /tmp/photonics-replay
-```
-
-Open the [replay dashboard](http://127.0.0.1:8875/) to view this simulation.
-
-To keep the simulation running across login sessions, stop any manually launched service on port 8874, then run `.venv/bin/python scripts/install_simulation_service.py`. The launch agent runs under the signed-in user. It can continue when the browser closes. The Mac must be awake to acquire a scheduled measurement. After a downtime, the journal retains actual acquisition times. To unload the service, run `launchctl bootout gui/$(id -u)/ai.photonics.lab-runtime-simulation`.
-
-## Operate individual instruments
-
-Open **All instrument controls** (Սարքերի բոլոր գործողությունները) from any run to use the previous Lab Agents workspace inside Autonomous Lab. **Preview home**, or the request `գնա տուն`, previews the saved printer position X 100, Y 222, Z 200 mm. The registered camera pose uses Y 222.94 mm. The movement preview shows the start, waypoints and speed before approval.
-
-| Previous operator actions | Where to use them |
-| --- | --- |
-| Connect, select, reorder, refresh or stop cameras, adjust exposure and resolution, capture and download images | Camera panel in All instrument controls |
-| Capture at the registered printer pose, verify marks, select matching pixels, triangulate a point and preview its approach | Stereo camera controls and the saved pair |
-| Detect glass and individual drops, select a matched drop, show bed and Raman coordinates, preview a slide or drop approach | Detect glass / Detect drops on the dashboard, or slide inspection in the instrument workspace |
-| Inspect printer status and position, set travel speed, preview an absolute XYZ move, go home, cancel or approve it | Dashboard or instrument assistant |
-| Inspect firmware, select a pump and direction, set power and time, run until stopped, stop one channel or all channels | Pump controls in the instrument workspace. The dashboard also offers timed pulses and All pumps off. Available controls follow the Nano firmware. |
-| Map each outlet's reach, align a pump over the glass, preview a water drop and confirm dispensing | Pump reach and dispensing controls beside the stereo images |
-| Locate a cylinder, rehearse with the pump off, position the nozzle or probe, approve a pulse and return, or return without dispensing | Cylinder and Raman positioning workflows in the instrument workspace |
-| Compare vessel heights and run the shorter-vessel demonstration, review and switch conversations, change language or theme | Run mode and chat sidebar in the instrument workspace |
-
-The instrument session keeps its equipment reservation when you close its tab. On the dashboard, **Return to instrument controls** reopens the same session, and **End instrument session** releases idle equipment for the next experiment. Inside the instrument workspace, **Autonomous Lab ↗** also ends the session. The parent run journals commands and outcomes. Codex can open the same workspace through `open_instrument_controls`.
-
-The simulator offers a three-drop slide, a marked cylinder, and the original cylinder. Slide and marked-cylinder views replay archived image regions at their registered pixel positions. Hardware uses the live cameras. For a machine-specific cylinder tool calibration or shorter-vessel profile, set `LAB_DESK_TOOL_PROFILE` or `LAB_DESK_EXPERIMENT_PROFILE` to the appropriate verified file. The saved Raman XY shift supports travel-height previews. Measuring a spectrum also requires the instrument and a verified measurement setup.
-
-The workspace includes **Detect glass**, **Detect drops**, and a pump form in English and Armenian. Choose the channel, direction, power and duration, preview the pulse and approve its revision. The Nano times the pulse. **All pumps off** can interrupt it. Hardware manual control uses `LAB_ALLOW_MANUAL_PUMP=1` with the commissioned `LAB_PUMP_PORT`. Experiment deposition has its own enable setting. For example, `պոմպ 2 50% 1 վ` previews a one-second pulse on channel 2.
-
-Detection uses the selected stereo pair when available. From a new request, the service captures a fresh pair. If the printer is away from the registered camera pose, the operator reviews and approves the positioning move first. Select a numbered drop to highlight it in both views. The Experiment MCP exposes the same operations through `preview_pump` and `inspect_slide`.
-
-## Use it in ChatGPT Desktop
-
-Run the hardware service on this computer on port 8876. Install the local
-**Photonics Lab** plugin once from the root of this repository:
+Install the Photonics Lab plugin from the repository root in a second terminal.
 
 ```sh
 codex plugin marketplace add .
 codex plugin add photonics-lab@photonicsai-lab
 ```
 
-In a new desktop chat, select **Photonics Lab** and describe the experiment in
-Armenian or English. For example, ask for a preview of pump 1 at 50% for
+Select **Photonics Lab** in a new Codex chat. Start with “Show my lab connections and tell me how to connect missing equipment” or “Ցույց տուր սարքերի կապը” and verify the mode before requesting an experiment.
+
+| Ask in chat | What the server does |
+| --- | --- |
+| Show connections and how to fix the printer | `show_lab_connections` shows labeled states, hardware or simulation, the current reservation and setup instructions. Hosts with MCP Apps show an expandable panel. Text works independently. |
+| Find the Nano, cameras and spectrometer | `discover_lab_devices` lists local candidates, camera assignments and USB serials. It never assigns devices. |
+| Can pump 2 reach this sample? | `check_experiment_readiness` checks device, permission, shift, height and travel prerequisites for a dispense. `preview_cycle` checks the full route. |
+| Show both cameras | `capture_camera_pair` takes two fresh pictures on request. `view_experiment_images` shows a saved pair without taking new pictures. |
+| Move the Raman spot over a slide | `calculate_tool_coordinates` resolves the shift. `preview_head_move` prepares a motion-only plan. |
+| Plot the latest AvaSoft export | `list_avasoft_spectra` and `read_avasoft_spectrum` read saved files even when the USB detector is absent. |
+| Review or stop a run | `inspect_experiment` returns its revision, journal and evidence. `control_experiment` supports pause, resume and stop. `all_pumps_off` requests a pump stop. |
+
+**Try a combined sequence in simulation.** Ask “Use one droplet from pump 2 at X100 Y100, take a photo from each camera, position the Raman head there at Z5, record one spectrum at 100 ms, then go home.” Supply the speeds and droplet settings for the current experiment. The following is a simulation example of the inputs Codex sends to `preview_cycle`.
+
+```json
+{
+  "steps": [
+    {"action": "droplet", "channel": 2, "target_xy": [100, 100]},
+    {"action": "camera_pair"},
+    {"action": "spectrum", "target_xyz": [100, 100, 5], "integration_ms": 100, "averages": 1},
+    {"action": "home"}
+  ],
+  "speeds": {"xy_mm_s": 10, "z_mm_s": 5},
+  "droplet_settings": {"2": {"material": "Simulated water", "power_pct": 50, "seconds": 1}}
+}
+```
+
+The local endpoint is `http://127.0.0.1:8876/mcp/`. By default the service exposes only MCP. The optional `--with-dashboard` switch exists for older installations. There is no website step in the chat workflow.
+
+### Preview and approve a run
+
+Ask for a preview of pump 1 at 50% for
 5 seconds at your specified bed coordinates, followed by pump 4 at 100% for
 10 seconds at the same point. Give the printer's XY travel speed and Z travel
 speed in mm/s for this run. The plugin asks for any missing speed before
@@ -71,9 +66,7 @@ preparing the preview, including when repeating an earlier experiment. The
 runtime checks the device limits and displays both speeds, the route and dose
 for each step, and the final return home. Each repeat gets its own preview
 and approval. Earlier runs retain their recorded routes. A blocked plan lists
-the settings or hardware that need attention. Approve an executable revision through the
-operator form or the [local dashboard](http://127.0.0.1:8876/). Keep the
-lab service running while the experiment executes.
+the settings or hardware that need attention. Use `approve_revision` and confirm the physical plan in the MCP form. If a client cannot show the form, the revision stays unapproved. Keep the lab service running while the experiment executes.
 
 Before every new dispensing experiment, including a repeat, the desktop
 plugin asks about each participating pump separately. Give its material,
@@ -108,7 +101,7 @@ settings. Review the images and readback before adjusting again.
 
 Ask Photonics Lab to locate the glass and droplets in a fresh camera pair.
 The read-only `measure_camera_targets` tool takes the run ID and capture ID
-from `capture_camera_pair` or `set_camera_exposure` and attempts automatic
+from `capture_camera_pair`, `set_camera_exposure` or a completed `camera_pair` cycle step and attempts automatic
 measurement. When the pair needs visual review, use `glass_corners_px` for
 the four slide corners in perimeter order in each full-resolution original.
 For `droplet_rims_px`, trace 12–16 points around each corresponding droplet's
@@ -154,48 +147,42 @@ python -m lab_runtime --mode simulation --scientist replay --port 8876 --data .l
 The plugin connects to the service running on that computer. Access to a
 shared physical bench requires a separate authenticated operator connection.
 
-## Use it from Codex
+### AvaSoft 8 and detector spectra
 
-The experiment MCP uses streamable HTTP on **http://127.0.0.1:8874/mcp/**. The project includes a scoped Codex configuration. To register it in a new Codex installation, use:
+Use `avasoft8_status` to check the desktop application, USB detection and recording folders separately. The Windows service looks for `avasoft8.exe` in the AvaSoft8 desktop folder, including a nested AvaSoft8 folder. For a custom installation, set `LAB_AVASOFT8_EXE` to the absolute executable path. To allow `open_avasoft8`, check the installed software's provenance and set `LAB_AVASOFT8_SHA256` to the verified executable fingerprint in the local launcher. The tool accepts no arbitrary command or path. It opens the native program only on request while the bench is idle. AvaSoft may hold the detector until its session ends.
 
-```sh
-codex mcp add photonics_lab --url http://127.0.0.1:8874/mcp/
-```
+**Plot saved files.** Put recordings under `Documents/AvaSoft`, `Documents/AvaSoft8`, or the service's `avasoft` data folder. Set `LAB_AVASOFT_DATA` to include one more absolute directory. Simulation reads only its own data folder. Choose a returned file ID from `list_avasoft_spectra`. Ask `read_avasoft_spectrum` for the displayed file, the trace and optionally the scan (1-based, defaults to last). The reader accepts labeled ASCII scope/Raman tables, AvaSoftX scope CSV exports and single-channel AVS82/AVS84 containers with four float arrays. The maximum input size is 32 MiB per file.
 
-In a Codex session with that server enabled, ask “Show my active lab experiment and explain the last measurement decision.” The website and MCP use identical run IDs, revisions, evidence, and control operations. Explicit approval applies to the displayed revision. The web assistant can show a preview in response to free-form text. Its approval button records the actual approval. A hardware approval requested through MCP presents the same revision to the operator through an MCP input form; the local website also accepts that revision. An all-pumps-off control is always available.
+For native RMN8/RMD8 confirm the stored axis in nm or Raman shift in cm⁻¹. The default trace is the stored scope channel. Select `dark_corrected` to subtract the stored dark trace. For unsupported native or multi-channel files, use **File → Convert File To → ASCII** in AvaSoft 8 with headers and one channel. Imported data retains its source, file hash and scan number. The service never treats a saved file as a fresh acquisition.
+
+**Acquire a spectrum.** The Windows service uses a compatible 64-bit AvaSpec SDK, normally `C:\Program Files\AvaSoftX\avaspecx64.dll`. Set `LAB_AVASPEC_DLL` for another verified absolute DLL path. A 32-bit AvaSoft 8 installation can coexist with this 64-bit driver. Release the detector in any application holding it.
+
+Use `preview_spectrum` for a stationary reading without motion, or add a `spectrum` step with sample X/Y and verified absolute printer Z to a cycle. Confirm integration time in ms and averages. Specify the USB serial when multiple devices are present. The service binds that serial to the preview and rechecks it before acquisition. Each spectrum is limited to 1–100 averages and at most 60 seconds of total integration.
+
+Approve the exact revision. After acquisition use `read_spectrum` to show the plot and saturation count. Set `include_samples` for the arrays. Each output CSV is checked against the journal hash. The detector records wavelength and counts. Supply a verified `excitation_nm` only to calculate the Raman shift. Neither a detector reading nor a positioning move turns on a laser. Verify focus and detector performance on the actual instrument before interpreting measurements.
 
 ## Scientific and device boundaries
 
 - **Scientist.** A LangGraph workflow routes planning and interpretation to a structured model provider. Codex is the default. The model sees the goal, capabilities, observations, answers, and plan. Device commands and coordinate calculations live in checked driver code.
 - **Runner.** One local worker holds the equipment reservation and claims each physical step durably before dispatch. The SQLite journal and captures live in `~/Library/Application Support/PhotonicsAI Lab Runtime/<mode>/` by default. Use `--data` for a separate installation. Offline, replay and live runs retain their provenance.
-- **Equipment.** The Executor calls private device MCP tools for status, preview, capture, movement, dispensing and stop. Printer motion, Nano protocols, and registered stereo optics are bundled here. Each physical resource has one owner. The approval covers one bounded dose and the reviewed routes. Changing the physical inspection target creates a new revision.
+- **Equipment.** The Executor calls private device MCP tools for status, preview, capture, movement, dispensing and stop. Printer motion, Nano protocols, and registered stereo optics are bundled here. Each physical resource has one owner. Approval covers the exact ordered actions, doses and reviewed routes. Changing the physical inspection target creates a new revision.
 - **Measurement.** The empty-slide reference precedes the dose. First evidence of a deposited drop bounds time zero between the earlier empty frame and the first matched deposit. Elapsed time is an interval. Subsequent footprints are checked against the same slide and first observed center. Missing or ambiguous boundaries retain both source frames and contribute no accepted area. An off-target landing can be observed from the stationary cameras. To move to it, request and approve a revised travel-height inspection route.
 - **Recovery.** A scheduled wait resumes from SQLite. A physical action with an unknown outcome holds the reservation until the operator records an inspection and closes that run. The system never automatically repeats a dose with an unknown outcome. Pause during active printer movement may require emergency shutdown and printer recovery.
-- **Adding instruments.** Extend the equipment capability list and device MCP with typed inputs, evidence-bearing results, and a simulator. Give the Executor the appropriate validation and approval rules, then expose the capability to the Scientist. The web and Codex clients share the same experiment interface. Raman acquisition is currently unavailable in hardware. The simulation-only spectral fixture writes an explicitly synthetic CSV. A physical Raman adapter will require the instrument interface, verified settings/readback and focus calibration.
-
 ## Commission the lab equipment
 
 ### Windows connection checks
 
 Install the runtime in a Python 3.12+ virtual environment. In PowerShell, set
 `$env:SSH_HOST` to the printer's LAN address and `$env:LAB_PUMP_PORT` to the
-identified Nano COM port. Start the dashboard from the repository:
+identified Nano COM port. Start the local service from the repository.
 
 ```powershell
-.\.venv\Scripts\python -X utf8 -m lab_runtime --mode hardware --port 8876 --data .lab-data/hardware
+.\.venv\Scripts\python -X utf8 -m lab_runtime --mcp-only --mode hardware --port 8876 --data .lab-data/hardware
 ```
 
-At [the hardware dashboard](http://127.0.0.1:8876/), a compatible stock Creality
-printer can report its live XYZ position over its dashboard connection. To
-preview printer moves on Windows, install PuTTY Plink and select **Sign in for
-motion**. Complete the SSH login in the Windows console and leave it open.
-The Nano
-reports its firmware and supported channels. **All instrument controls** offers
-camera preview in the browser. Registered stereo measurement uses the commissioned
-Mac capture driver. With AvaSoftX installed, the runtime
-lists USB spectrometers by serial number. Set `LAB_AVASPEC_DLL` if the vendor
-library is in a different location. Spectrum acquisition requires a measurement
-adapter. The hardware MCP endpoint is `http://127.0.0.1:8876/mcp/`.
+Ask Codex to check connections. Use `start_printer_sign_in` if the printer requires SSH. Install PuTTY Plink, verify the host fingerprint in the Windows console and sign in there. Keep that console open. Never paste credentials into chat. Live XYZ telemetry alone does not authorize motion.
+
+Connect the Nano by USB and close any serial monitor that holds the port. The status report shows the actual firmware and channel count. Connect both external A4tech cameras, use `discover_lab_devices` to match their IDs to the physical cameras and configure `LAB_CAMERA_1` and `LAB_CAMERA_2` in calibration order. Use `camera_pair` in Windows cycles. The `capture` step requires the registered macOS stereo driver. See [hardware setup](lab_runtime/hardware/README.md) for motion and dispensing settings.
 
 ### Lab Mac
 
@@ -204,21 +191,21 @@ Configure the registered cameras and their bed calibration, the authenticated pr
 Run hardware commissioning on a distinct port to keep it separate from the default simulation:
 
 ```sh
-.venv/bin/python -m lab_runtime --mode hardware --port 8876
+.venv/bin/python -m lab_runtime --mcp-only --mode hardware --port 8876
 ```
 
-1. Inspect hardware status and **Capture registered pair** at the calibrated camera pose. Verify identities, framing and the slide, and compare against the live bench.
-2. Choose **Preview pump-off rehearsal**, inspect both physical routes, and approve the rehearsal. It cannot dispense.
+1. Inspect hardware status and `capture_registered_pair` at the calibrated camera pose. Verify identities, framing and the slide, and compare against the live bench.
+2. Call `preview_pump_off_rehearsal`, inspect both physical routes, and approve the rehearsal. It cannot dispense.
 3. Request the drying-drop experiment. Verify its outlet, working height, slide, paths, and single-dose preset in the physical setup before approving that run. Nano protocol acknowledgement alone establishes neither delivered volume nor motor rotation. Confirm deposition from the images.
 
 ## Verification
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
-node --test tests/test_browser.cjs
+node --test tests/test_connection_app.cjs tests/test_browser.cjs
 ```
 
-The Python suite covers durable recovery, plan revision checks, signed device previews, one-shot dosing, reference/footprint evidence, and MCP. It replays archived two-drop, three-drop, blank-slide, and reflection captures, plus synthetic drying trajectories. The separate browser test uses Playwright and Chromium with a temporary service and data directory; install those dependencies to enable it. It exercises a closed tab, a separate MCP client, bilingual views, reports and equipment checks. The default test suite sends no commands to physical instruments.
+The Python suite covers durable recovery, plan revision checks, signed device previews, one-shot dosing, reference/footprint evidence, and MCP. It replays archived two-drop, three-drop, blank-slide, and reflection captures, plus synthetic drying trajectories. The MCP App test renders a simulated chat and checks the paired images. The compatibility test uses Playwright and Chromium with a temporary service and data directory. Install those dependencies to enable it. It exercises a closed tab, a separate MCP client, bilingual views, reports and equipment checks. The default test suite sends no commands to physical instruments.
 
 ### Lab Mac verification, December 16, 2026
 

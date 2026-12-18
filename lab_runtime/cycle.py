@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from .hardware.printer_policy import MAX_ABSOLUTE_XY_SPEED, MAX_Z_SPEED
 
@@ -78,11 +78,36 @@ class CaptureStep(Step):
     action: Literal["capture"]
 
 
+class CameraPairStep(Step):
+    """Two unregistered frames at the reviewed camera pose, including on Windows."""
+    action: Literal["camera_pair"]
+
+
+class SpectrumSettings(Step):
+    integration_ms: float = Field(ge=0.01, le=60000, description="Detector integration time in ms per scan.")
+    averages: int = Field(default=1, ge=1, le=100)
+    serial: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,10}$",
+                               description="AvaSpec USB serial. Required if multiple instruments are detected.")
+    excitation_nm: float | None = Field(default=None, ge=1, le=100000,
+                                        description="Known excitation wavelength for calculating shift only.")
+
+    @model_validator(mode="after")
+    def bounded_exposure(self):
+        if self.integration_ms * self.averages > 60000:
+            raise ValueError("Integration time times averages may not exceed 60000 ms per spectrum.")
+        return self
+
+
+class SpectrumStep(SpectrumSettings):
+    action: Literal["spectrum"]
+    target_xyz: XYZ = Field(description="Raman spot bed X/Y and verified absolute printer Z in mm.")
+
+
 class HomeStep(Step):
     action: Literal["home"]
 
 
-CycleStep = Annotated[PumpStep | DropletStep | MoveStep | CaptureStep | HomeStep, Field(discriminator="action")]
+CycleStep = Annotated[PumpStep | DropletStep | MoveStep | CaptureStep | CameraPairStep | SpectrumStep | HomeStep, Field(discriminator="action")]
 CycleSteps = Annotated[list[CycleStep], Field(min_length=1, max_length=100)]
 _steps = TypeAdapter(CycleSteps)
 
