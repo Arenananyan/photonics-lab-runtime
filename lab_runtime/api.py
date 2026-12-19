@@ -27,24 +27,29 @@ from mcp_types import (
     ElicitResult,
     InputRequiredResult,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from . import avasoft_files
-from .hardware import avasoft
+from .hardware import avasoft, laser
 from .camera_targets import CaptureID, DropletRims, GlassCorners, measure_saved_targets
 from .connections import PROBES, Instrument, Language, Task, connection_report, explain_blockers, inventory_report, readiness
-from .cycle import CycleSpeeds, CycleSteps, DropletRecipe, DropletSettings, SpectrumSettings, XY
-from .manual_motion import ToolName, ToolTarget, parse_manual_motion
+from .cycle import CycleSpeeds, CycleSteps, DropletRecipe, DropletSettings, LaserExposure, SpectrumSettings, XY, XYZ, ordered_moves
+from .manual_motion import HOME_XYZ, ToolName, ToolTarget, parse_manual_motion
 from .manual_pump import incomplete_pump_command, pump_command
 from .runner import CYCLE_PROTOCOLS, TERMINAL, can_delete_chat, commissioned_channel, reserves_equipment
 from .science import compact
-from .spectra import plot as spectrum_plot, read_record
+from . import printer_only, shortcuts
+from . import raman_focus, raman_sop
+from .spectra import plot as spectrum_plot
 
 STATIC = Path(__file__).with_name("static")
 MCP_UI = Path(__file__).with_name("mcp_ui")
 CONNECTION_VIEW = "ui://photonics-lab/connections-v1.html"
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 ExposureStops = Annotated[int, Field(strict=True, ge=1, le=4)]
+AbsoluteExposure = Annotated[int, Field(strict=True, ge=-13, le=-1)]
+CameraSelection = Literal["both", "1", "2"]
+Detection = Literal["none", "glass", "droplets", "markers"]
 
 
 class Command(BaseModel):
@@ -67,6 +72,10 @@ class Command(BaseModel):
         "four_pump_cycle",
         "custom_cycle",
         "head_move",
+        "home",
+        "mesh_only",
+        "jog",
+        "move_axes",
         "capture_camera_pair",
         "refresh_motion",
         "prepare_motion",
@@ -90,6 +99,12 @@ class Command(BaseModel):
     droplet_settings: DropletSettings | None = None
     target: ToolTarget | None = None
     exposure_stops: ExposureStops | None = None
+    exposure_log2_s: AbsoluteExposure | None = None
+    delta_xyz: XYZ | None = None
+    axes: dict[Literal["x", "y", "z"], Annotated[float, Field(strict=True, allow_inf_nan=False)]] | None = None
+    clear_saved_mesh: bool = Field(default=False, strict=True)
+    without_nano: StrictBool = False
+    return_home: StrictBool = True
 
 
 DESK_COMMAND = re.compile(
@@ -105,6 +120,11 @@ def speed_request(language):
     question = ("Ի՞նչ արագություններ օգտագործել այս փորձի համար՝ XY շարժման և Z բարձրացման կամ իջեցման համար (մմ/վ)։"
                 if language == "hy" else "What XY travel speed and Z lift/lower speed should this run use, in mm/s?")
     return {"speeds_required": True, "message": question}
+
+
+def laser_blocked(mode):
+    return {"mode": mode, "status": "blocked", "can_request_approval": False,
+            "blockers": [{"code": "laserUnavailable", "next_step": laser.UNAVAILABLE}]}
 
 
 def run_setup_request(cmd, action, mode, require_speeds):
@@ -138,16 +158,18 @@ def run_setup_request(cmd, action, mode, require_speeds):
                     f"For each pump ({numbers}), what material is loaded, and what power (%) and pulse duration "
                     "(seconds) dispense one droplet for this experiment?")
         request.update(droplet_settings_required=True, channels=missing, droplet_message=question, message=question)
-    if cmd.speeds is None and (action in CYCLE_PROTOCOLS or action == "head_move" or
+    if cmd.speeds is None and (action in CYCLE_PROTOCOLS or action in ("head_move", "home", "jog", "move_axes") or
                                (require_speeds and action in ("create", "rehearsal"))):
         request.update(speed_request(cmd.language))
     return request
 
 
 class Service:
-    def __init__(self, runner, *, mcp_only=False):
+    def __init__(self, runner, *, mcp_only=False, viewer_url=None):
+        self.viewer_url = viewer_url
         self.runner = runner
         self.mcp_only = mcp_only
+        self.snapshots = shortcuts.StatusSnapshots()
         self.printer_login_lock = Lock()
         self.printer_login_process = None
 
@@ -173,25 +195,22 @@ class Service:
                 raise HTTPException(503, "Timed out checking the printer sign-in session.") from error
             except (OSError, RuntimeError, ValueError) as error:
                 raise HTTPException(409, str(error)) from error
+        self.snapshots.clear()
         return {"status": "opened"}
 
     def status(self, language="en", *, refresh=False, include=None):
         self.runner.workbench.check_process()
-        status = self.runner.devices.call("status", {"refresh": refresh, "include": include})
-        active = next((run for run in self.runner.store.runs() if reserves_equipment(run)), None)
-        reservation = None
-        if active:
-            reason = "end_desk" if active["status"] == "desk_open" else "run_reserved"
-            if active.get("uncertain"):
-                reason = "inspection_required"
-            reservation = {"run_id": active["id"], "status": active["status"], "reason": reason}
+        status, _ = self.snapshots.probe(self.runner, include, fresh=refresh, reuse=False)
+        reservation = shortcuts.reservation(self.runner.store)
         return {**status, "provider": self.runner.provider.name,
                 "connections": connection_report(status, reservation, language)}
 
     def discover(self, language):
         return inventory_report(self.runner.devices.call("inventory", {}), language)
 
-    def check_equipment(self, task, channel, target_xy, language):
+    def check_equipment(self, task, channel, target_xy, language, *, without_nano=False):
+        if without_nano and task != "move":
+            raise ValueError("Printer-only checks apply to movement only.")
         if (task in {"dispense", "manual_pump"}) != (channel is not None):
             raise ValueError("Specify a channel only for dispense or manual_pump. Both require one.")
         if (task == "dispense") != (target_xy is not None):
@@ -199,43 +218,74 @@ class Service:
         outlet = None
         if task == "dispense":
             outlet = self.runner.devices.call("outlet_position", {"channel": channel, "target_xy": target_xy})
-        status = self.status(language, refresh=True, include=PROBES[task])
-        return readiness(status, status["connections"], task, channel, target_xy, outlet)
+        status = self.status(language, refresh=True, include=["printer"] if without_nano else PROBES[task])
+        isolation = self.runner.devices.call("standalone_status", {}) if without_nano else None
+        return readiness(status, status["connections"], task, channel, target_xy, outlet, standalone=isolation)
 
     def instrument_request(self, language, command):
         if self.mcp_only:
-            return {"tools": ["show_lab_connections", "capture_camera_pair", "preview_head_move",
-                              "preview_pump", "preview_cycle", "preview_spectrum"],
+            return {"tools": ["quick_status", "camera_view", "preview_head_move", "preview_home", "preview_jog",
+                              "tool_positions", "preview_pump", "preview_dispense", "preview_cycle", "preview_spectrum"],
                     "message": "Use individual instrument tools in chat, or preview a single ordered cycle."}
         from urllib.parse import urlencode
         rid = self.runner.workbench.launch(language)
         return {"run_id": rid, "instrument_path": f"/instruments/{rid}/#" + urlencode({"command": command})}
 
+    def initial_preview(self, run):
+        if self.mcp_only:
+            self.runner.tick(initial_run=run["id"])
+            run = self.runner.store.snapshot(run["id"])
+        return {"run": run}
+
+    def stop_pump(self, channel):
+        """Respect run ownership and mark an interrupted dose for operator inspection."""
+        r = self.runner
+        text = f"pump {channel} off"
+        try:
+            with r.workbench.lock:
+                if r.workbench.run_id:
+                    return r.workbench.execute(r.workbench.run_id, "chat",
+                        {"text": text, "mode": "printer", "thread_id": "operator-stop"})
+                with r.store.lock:
+                    active = r.store.find(reserves_equipment)
+                    dose = ((active or {}).get("plan") or {}).get("dose") or {}
+                    if active and active.get("protocol") in CYCLE_PROTOCOLS and active.get("stage") == "dispense":
+                        route = active["plan"]["routes"][active["cycle_index"]]
+                        dose = route.get("dose_after_arrival") or {}
+                    if active and dose.get("channel") == channel:
+                        reply = r.all_off()
+                        message = (f"Pump {channel} stopped." if reply.get("acknowledged") else
+                                   "All-off requested. No acknowledgement. Check the pumps.")
+                        return {"device": reply, "message": message}
+                    if active:
+                        return {"message": f"Pump {channel} has no active pulse in this run."}
+                    reply = r.devices.call("stop_channel", {"channel": channel})
+                    return {"device": reply, "message": f"Pump {channel} stopped."}
+        finally:
+            self.snapshots.clear()
+
     def act(self, cmd, *, require_speeds=False):
         r = self.runner
         action = cmd.action
-        if cmd.exposure_stops is not None and action != "capture_camera_pair":
+        if (action == "custom_cycle" and r.mode != "simulation"
+                and any(getattr(s, "laser", None) is not None for s in cmd.steps or [])):
+            return laser_blocked(r.mode)
+        if (cmd.exposure_stops is not None or cmd.exposure_log2_s is not None) and action != "capture_camera_pair":
             raise ValueError("Exposure adjustment belongs to a camera-pair capture.")
+        if cmd.clear_saved_mesh and action not in ("home", "mesh_only", "head_move", "jog", "move_axes"):
+            raise ValueError("Mesh unload requires a reviewed motion or stationary mesh preview.")
+        if action == "custom_cycle" and (cmd.without_nano or not cmd.return_home):
+            # Reject incompatible actions before asking for speeds or pump recipes.
+            printer_only.check_route_options([step.model_dump() for step in cmd.steps or []],
+                                             cmd.droplet_settings, without_nano=cmd.without_nano,
+                                             return_home=cmd.return_home)
+        elif not cmd.return_home or (cmd.without_nano and action not in ("home", "jog", "head_move", "move_axes")):
+            raise ValueError("Printer-only mode requires an explicit motion request.")
         if action in ("chat", "create"):
             text = (cmd.message if action == "chat" else cmd.goal).casefold().strip(" .։!?")
             if stop := re.fullmatch(r"pump ([1-4]) off", text):
                 channel = int(stop[1])
-                with r.workbench.lock:
-                    if r.workbench.run_id:
-                        return r.workbench.execute(r.workbench.run_id, "chat",
-                            {"text": text, "mode": "printer", "thread_id": "operator-stop"})
-                    with r.store.lock:
-                        active = next((run for run in r.store.runs() if run["status"] not in TERMINAL), None)
-                        dose = ((active or {}).get("plan") or {}).get("dose") or {}
-                        if active and active.get("protocol") in CYCLE_PROTOCOLS and active.get("stage") == "dispense":
-                            route = active["plan"]["routes"][active["cycle_index"]]
-                            dose = route.get("dose_after_arrival") or {}
-                        if active and dose.get("channel") == channel:
-                            return {"device": r.all_off(), "message": f"Pump {channel} stopped."}
-                        if active:
-                            return {"message": f"Pump {channel} has no active pulse in this run."}
-                        reply = r.devices.call("stop_channel", {"channel": channel})
-                        return {"device": reply, "message": f"Pump {channel} stopped."}
+                return self.stop_pump(channel)
             if text in {"four pump cycle", "four-pump cycle", "չորս պոմպերի ցիկլ", "չորս պոմպի ցիկլ"}:
                 return self.act(Command(action="four_pump_cycle", language=cmd.language, speeds=cmd.speeds,
                                         droplet_settings=cmd.droplet_settings))
@@ -264,19 +314,21 @@ class Service:
                 raise ValueError("Ընտրիր ալիքը, հզորությունն ու տևողությունը / Choose channel, power and duration. E.g. pump 2 50% 1s")
         setup = run_setup_request(cmd, action, r.mode, require_speeds)
         if setup.get("unavailable") == "spectrum_acquisition" and self.mcp_only:
-            return {"tool": "preview_spectrum", "settings_required": True,
-                    "message": ("Նշիր ինտեգրման ժամանակը մվ-ով և միջինացման քանակը։" if cmd.language == "hy"
-                                else "For preview_spectrum, specify integration time (ms) and averages. "
-                                     "Use a spectrum step in preview_cycle if positioning is also requested.")}
+            return {"tool": "preview_spectrum", "settings_required": True, "procedure_tool": "get_raman_sop",
+                    "message": ("Տես get_raman_sop։ Նշիր չափման տեսակը, ինտեգրման ժամանակը մվ-ով և միջինացումների քանակը։"
+                                if cmd.language == "hy" else
+                                "Follow get_raman_sop for 785 nm. Specify dark or sample, holder, fitted lens, "
+                                "integration (ms) and averages. A sample needs a matching dark_run_id. "
+                                "An unclassified detector reading is raw only.")}
         if setup:
             return setup
         if action == "manual_pump":
             if None in (cmd.channel, cmd.power_pct, cmd.seconds) or not cmd.power_pct:
                 raise ValueError("Select a pump, nonzero power and duration.")
             goal = f"{'Պոմպ' if cmd.language == 'hy' else 'Pump'} {cmd.channel} · {cmd.power_pct}% · {cmd.seconds:g} s"
-            return {"run": r.create(goal, cmd.language, protocol=action,
-                    droplet_settings=cmd.droplet_settings,
-                    pump_request={"pump_channel": cmd.channel, "power_pct": cmd.power_pct, "seconds": cmd.seconds})}
+            run = r.create(goal, cmd.language, protocol=action, droplet_settings=cmd.droplet_settings,
+                           pump_request={"pump_channel": cmd.channel, "power_pct": cmd.power_pct, "seconds": cmd.seconds})
+            return self.initial_preview(run)
         if action in ("detect_glass", "detect_drops"):
             source = None
             if cmd.run_id:
@@ -380,34 +432,73 @@ class Service:
                 result["run"] = r.store.snapshot(rid)
             return result
         if action == "all_off":
-            return {"device": r.all_off(), "message": "All-off command processed."}
+            try:
+                return {"device": r.all_off(), "message": "All-off command processed."}
+            finally:
+                self.snapshots.clear()
         if action == "create":
             return {"run": r.create(cmd.goal, cmd.language, cmd.scenario, speeds=cmd.speeds,
                                     droplet_settings=cmd.droplet_settings)}
         if action == "four_pump_cycle":
             goal = "Չորս պոմպերի ցիկլ" if cmd.language == "hy" else "Four-pump cycle"
-            return {"run": r.create(goal, cmd.language, protocol=action, speeds=cmd.speeds,
-                                    droplet_settings=cmd.droplet_settings)}
-        if action == "head_move":
+            run = r.create(goal, cmd.language, protocol=action, speeds=cmd.speeds,
+                           droplet_settings=cmd.droplet_settings)
+            return self.initial_preview(run)
+        if action in ("home", "mesh_only"):
+            home = action == "home"
+            motion = {"frame": "absolute", "axes": dict(zip("xyz", HOME_XYZ)) if home else {}, "preset": action,
+                      "clear_saved_mesh": cmd.clear_saved_mesh or not home, "without_nano": cmd.without_nano}
+            goal = "Return to the lab home position" if home else "Unload saved bed mesh without moving"
+            run = r.create(goal, cmd.language, protocol="manual_move", motion=motion, speeds=cmd.speeds)
+        elif action == "move_axes":
+            if not cmd.axes:
+                raise ValueError("Specify at least one absolute printer axis in millimetres.")
+            motion = {"frame": "absolute", "axes": cmd.axes}
+            if cmd.without_nano:
+                motion["without_nano"] = True
+            if cmd.clear_saved_mesh:
+                motion["clear_saved_mesh"] = True
+            run = r.create("Position printer axes", cmd.language, protocol="manual_move", motion=motion, speeds=cmd.speeds)
+        elif action == "jog":
+            if not cmd.delta_xyz or not any(cmd.delta_xyz):
+                raise ValueError("Specify at least one nonzero offset in millimetres.")
+            axes = {axis: value for axis, value in zip("xyz", cmd.delta_xyz) if value}
+            motion = {"frame": "relative", "axes": axes}
+            if cmd.without_nano:
+                motion["without_nano"] = True
+            if cmd.clear_saved_mesh:
+                motion["clear_saved_mesh"] = True
+            run = r.create("Jog printer", cmd.language, protocol="manual_move", motion=motion, speeds=cmd.speeds)
+        elif action == "head_move":
             if cmd.target is None:
                 raise ValueError("Specify a tool and its target.")
             motion = cmd.target.motion()
+            if cmd.clear_saved_mesh:
+                motion["clear_saved_mesh"] = True
+            if cmd.without_nano:
+                if cmd.target.tool not in ("nozzle", "raman"):
+                    raise ValueError("Use nozzle or Raman positioning for a printer-only move.")
+                motion["without_nano"] = True
             goal = f"{cmd.target.tool} · X{cmd.target.x:g} Y{cmd.target.y:g} Z{cmd.target.z:g} mm"
             run = r.create(goal, cmd.language, protocol="manual_move", motion=motion, speeds=cmd.speeds)
         elif action == "capture_camera_pair":
             goal = (f"Capture a camera pair at {cmd.exposure_stops} EV lower exposure"
                     if cmd.exposure_stops is not None else "Capture a camera pair")
-            run = r.create(goal, cmd.language, protocol=action, exposure_stops=cmd.exposure_stops)
+            if cmd.exposure_log2_s is not None:
+                goal = f"Capture a camera pair at 2^{cmd.exposure_log2_s} s"
+            run = r.create(goal, cmd.language, protocol=action, exposure_stops=cmd.exposure_stops,
+                           exposure_log2_s=cmd.exposure_log2_s)
         elif action == "custom_cycle":
             if not cmd.steps:
                 raise ValueError("Provide the ordered cycle steps to preview.")
             goal = "Փորձի քայլեր" if cmd.language == "hy" else "Custom experiment cycle"
             run = r.create(goal, cmd.language, protocol=action, steps=cmd.steps, speeds=cmd.speeds,
-                           droplet_settings=cmd.droplet_settings)
-        if action in ("head_move", "capture_camera_pair", "custom_cycle"):
+                           droplet_settings=cmd.droplet_settings, without_nano=cmd.without_nano,
+                           return_home=cmd.return_home)
+        if action in ("head_move", "home", "mesh_only", "jog", "move_axes", "capture_camera_pair", "custom_cycle"):
             r.tick(initial_run=run["id"])
             result = {"run": r.store.snapshot(run["id"])}
-            if self.mcp_only and action == "custom_cycle":
+            if self.mcp_only and action in ("custom_cycle", "home", "mesh_only", "jog", "move_axes", "head_move"):
                 result.update(review_details(result["run"]))
             if not self.mcp_only:
                 result["review_path"] = f"/?run={run['id']}"
@@ -438,6 +529,12 @@ def spectrum_review_text(settings, language):
                f" × {settings['averages']} {'միջինացում' if hy else 'averages'}")
     if "excitation_nm" in settings:
         details += f" · {'Գրգռում' if hy else 'Excitation'} {settings['excitation_nm']:g} nm"
+    if exposure := settings.get("laser"):
+        duration = settings["integration_ms"] * settings["averages"]
+        action = "Լազերի սիմուլյացիա" if hy else "SIMULATED LASER"
+        off = "ապա անջատում" if hy else "then simulated off"
+        return (f"{details} · {action} {exposure['controller_id']} · "
+                f"{exposure['power_pct']}% · {duration:g} ms · {off}")
     return details + (" · առանց լազերի կառավարման" if hy else " · detector only, no laser control")
 
 
@@ -445,6 +542,30 @@ def cycle_review_text(plan, language):
     """Format only signed plan data for the operator's approval form."""
     hy = language == "hy"
     lines = []
+    routes = plan["routes"]
+    focus = plan.get("focus")
+    if focus:
+        settings = focus["settings"]
+        count = sum(len(t["verified_z_mm"]) for t in focus["targets"])
+        duration = count * settings["integration_ms"] * settings["averages"]
+        lines.append(f"Raman Z sweep · {count} scans · {duration:g} ms combined integration")
+        lines.append(spectrum_review_text(settings, language))
+        lines.append("One stationary scan per listed target height. Laser off before every move and return home.")
+        if focus.get("glass_reference"):
+            lines.append(f"Matched glass reference · {focus['glass_reference']}")
+        for t in focus["targets"]:
+            heights = " → ".join(f"{z:g}" for z in t["verified_z_mm"])
+            band = f" · {t['band_cm1'][0]:g}–{t['band_cm1'][1]:g} cm⁻¹" if t.get("band_cm1") else " · automatic peak"
+            lines.append(f"{t['name']} · bed XY {t['target_xy']} · absolute Z {heights} mm{band}")
+    dry_path = (len(routes) > 1 or any("path" in r for r in routes)) and all(
+        leg["action"] in ("move", "path", "circle", "home", "lift") and "start" in leg for leg in routes
+    )
+    if dry_path:
+        start = " / ".join(f"{v:g}" for v in routes[0]["start"])
+        finish = " / ".join(f"{v:g}" for v in routes[-1]["end"])
+        lines.append((f"Մեկ հաստատում ամբողջ ուղու համար · {len(routes)} հատված · առանց հեղուկի մատակարարման"
+                      if hy else f"One approval for the entire route · {len(routes)} {'leg' if len(routes) == 1 else 'legs'} · no dispensing"))
+        lines.append(("Տպիչի սկիզբ → ավարտ" if hy else "Printer start → finish") + f" XYZ (mm) {start} → {finish}")
     for route in plan["routes"]:
         action = route["action"]
         number = route["step_index"] + 1
@@ -461,10 +582,54 @@ def cycle_review_text(plan, language):
             title = "Երկու լուսանկար" if hy else "Take two unregistered camera photos"
         elif action == "spectrum":
             title = spectrum_review_text(route["spectrum_after_arrival"], language)
+        elif action == "path":
+            step = plan["steps"][number - 1]
+            title = "Շարունակական ուղի առանց միջանկյալ կանգառների" if hy else "Continuous path, no intermediate stops"
+            title += f" · {step['tool']} · {len(route['path'])} " + ("կետ" if hy else "points")
+            if "start" in route:
+                # All XY segments share one height and one feed. Show every ordered printer coordinate.
+                label = "Տպիչ" if hy else "Printer"
+                points = " → ".join(f"({x:g}, {y:g})" for x, y, _ in [route["start"], *route["waypoints"]])
+                lines.append(f"{number}. {title} · Z{route['end'][2]:g} · {route['speeds_mm_s'][0]:g} mm/s")
+                lines.append(f"  {label} XY (mm) {points}")
+                continue
+        elif action == "circle":
+            tool = plan["steps"][number - 1]["tool"]
+            circle = route["circle"]
+            x, y, z = route["tool_target"]
+            direction = "CW" if circle["clockwise"] else "CCW"
+            title = ("Շրջան առանց միջանկյալ կանգառների" if hy else "Continuous circle, no intermediate stops")
+            title += (f" · {tool} X{x:g} Y{y:g} Z{z:g} · R{circle['radius_mm']:g} mm · "
+                      f"{direction} · {circle['segments']} " + ("հատված" if hy else "segments"))
+            if circle["visit_center"]:
+                title += " · " + ("նախ կենտրոնով" if hy else "via center first")
+            if "start" in route:
+                # The signed center, radius, direction, count and first vertex define the entire rim.
+                px, py, _ = circle["center_xyz"]
+                rim = " / ".join(f"{v:g}" for v in route["end"])
+                label = "Տպիչի կենտրոն" if hy else "Printer center"
+                entry = "Մուտք և ավարտ" if hy else "Rim entry and finish"
+                lines.append(f"{number}. {title} · {route['speeds_mm_s'][0]:g} mm/s")
+                lines.append(f"  {label} X{px:g} Y{py:g} · {entry} XYZ (mm) {rim}")
+                continue
         elif action == "move":
             title = plan["steps"][number - 1]["tool"]
         else:
             title = "Վերադարձ տուն" if hy else "Move to home position"
+        if dry_path:
+            # Keep long reviews readable without hiding clearance moves or actual feed rates.
+            if action == "move" and title == "raman":
+                target = route["tool_target"]
+                title += f" X{target[0]:g} Y{target[1]:g}"
+                if focus:
+                    title += f" Z{target[2]:g} · scan {raman_focus.target_at(focus, route['step_index'])['name']}"
+            points = [
+                " / ".join(f"{axis:g}" for axis in point) + f" ({speed:g} mm/s)"
+                for point, speed in zip(route["waypoints"], route["speeds_mm_s"], strict=True)
+            ]
+            path = " → ".join(points) or ("Արդեն տեղում է" if hy else "Already there")
+            lines.append(f"{number}. {title} · {path}")
+            continue
         lines.append(f"{number}. {title}")
         if target := route.get("tool_target"):
             lines.append(f"  {'Նպատակակետ' if hy else 'Tool target'} X{target[0]:g} Y{target[1]:g} mm")
@@ -490,17 +655,63 @@ def review_details(run):
     result = {"blockers": explain_blockers(plan, language)}
     if plan.get("purpose") == "custom_cycle":
         result["review"] = cycle_review_text(plan, language)
+    elif plan.get("purpose") == "manual_pump":
+        dose = plan["dose"]
+        channel = dose["channel"]
+        name = "Պոմպ" if language == "hy" else "Pump"
+        position = "Ընթացիկ դիրքում" if language == "hy" else "At the current position without moving"
+        result["review"] = f"{position} · {name} {channel} · {dose['power_pct']}% · {dose['seconds']:g} s"
+        if recipe := (plan.get("droplet_settings") or {}).get(str(channel)):
+            label = "Մեկ կաթիլ" if language == "hy" else "One droplet"
+            result["review"] += f"\n{label} · {recipe['material']} · {recipe['power_pct']}% · {recipe['seconds']:g} s"
     elif plan.get("purpose") == "spectrum":
         title = "Գրանցում ընթացիկ դիրքում" if language == "hy" else "Measure at current position without moving"
         result["review"] = title + "\n" + spectrum_review_text(plan["settings"], language)
+        if plan.get("laser_pose"):
+            xyz = " / ".join(f"{v:g}" for v in plan["laser_pose"]["capture_pose"])
+            result["review"] += f"\nPrinter XYZ (mm) {xyz}"
+    elif plan.get("purpose") == "manual_move":
+        result["review"] = shortcuts.motion_review(plan, language)
+        if issue := plan.get("preview_blocker"):
+            result["blockers"] = shortcuts.motion_blockers(issue, language)
+    if plan.get("printer_only"):
+        notice = ("Միայն տպիչը։ Nano-ն կարող է միացված մնալ USB-ով։ Հաստատիր, որ բոլոր չորս պոմպերի "
+                  "շարժիչների սնուցումը ֆիզիկապես անջատված է, իսկ ուղին՝ ազատ։ Nano-ի հետ կապ և դոզավորում չեն լինելու։"
+                  if language == "hy" else
+                  "Printer only. Nano USB can stay connected. Confirm pump power is physically disconnected "
+                  "from all four motors and the path is clear. No Nano communication or dispensing.")
+        result["review"] = notice + "\n" + result["review"]
+    if plan.get("raman_sop"):
+        result["raman_sop"] = plan["raman_sop"]
+        result["review"] += "\n" + raman_sop.review(plan, language)
     return result
 
 
 def experiment_server(service):
-    mcp = FastMCP("PhotonicsAI Experiments")
+    mcp = FastMCP("PhotonicsAI Experiments", instructions=(
+        "For routine requests call the matching tool directly. No general status call, shell or restart first. "
+        "Only use existing lab tools. Never edit, install, restart or reconfigure the lab to operate it. "
+        "Use preview_circle for circles and preview_waypoints for other continuous paths. Set continuous=false for distinct stops. Never split points into separate approvals. "
+        "For explicit printer-only travel or requests to leave the pumps unused, set without_nano=true. "
+        "Nano USB can stay connected. Pump motor power must be disconnected. If blocked, report the blocker. "
+        "camera_view shows raw photos, live_camera_view links the viewer, quick_status checks equipment. "
+        "Use calibrate_cameras only for explicit A-D recalibration. Check the proposed fit before saving. "
+        "Use read_laser_controller_id for passive USB and nameplate lookup. Never claim a label is firmware readback. "
+        "Use laser_status for USB evidence. Laser exposures are simulation only. Never substitute a detector scan for a blocked laser request. "
+        "For every 785 nm measurement follow get_raman_sop in order. Confirm setup and fitted lens, never infer Z. "
+        "Use preview_spectrum with raman.role=dark, inspect the recorded dark_check, then raman.role=sample "
+        "with the matching dark_run_id. Keep laser emission off while waiting and throughout all movement. "
+        "Only a trained local operator manages illumination. Confirm it is off via finish_raman_measurement after a hardware sample. "
+        "Raw detector and cycle spectra cannot stand in for illuminated samples or shielded darks. "
+        "Use preview_raman_focus for automated Z sweeps with operator-verified absolute heights. "
+        "Read the result with read_raman_focus. Use compare_raman_focus for existing scans at one location. "
+        "preview_home combines optional raw views, saved mesh unload and home. "
+        "Request only missing settings for this run. Show the review and use approve_revision once for execution."
+    ))
 
-    async def start_with_settings(cmd, ctx):
-        result = await asyncio.to_thread(service.act, cmd, require_speeds=True)
+    async def start_with_settings(cmd, ctx, *, execute=None):
+        act = execute or service.act
+        result = await asyncio.to_thread(act, cmd, require_speeds=True)
         forms = {}
         if result.get("speeds_required"):
             forms["speeds"] = (result["message"], CycleSpeeds)
@@ -543,7 +754,19 @@ def experiment_server(service):
         speeds = answers.pop("speeds", cmd.speeds)
         settings = {**(cmd.droplet_settings or {}), **answers}
         ready = cmd.model_copy(update={"speeds": speeds, "droplet_settings": settings or None})
-        return await asyncio.to_thread(service.act, ready, require_speeds=True)
+        return await asyncio.to_thread(act, ready, require_speeds=True)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def quick_status(device: Instrument | None = None, refresh: bool = False, language: Language = "en") -> dict:
+        """What's connected? Select printer for XYZ and mesh, pump for channels, cameras or raman.
+        Display only. Reuses readings up to 5s unless refresh=True. No preflight needed before other tools."""
+        return service.snapshots.quick(service.runner, device, language, refresh)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def run_status(run_id: CaptureID | None = None,
+                         wait_seconds: Annotated[int, Field(strict=True, ge=0, le=20)] = 0) -> dict:
+        """Progress, blockers and results of current or latest run. After approval, wait up to 20s in one call."""
+        return await asyncio.to_thread(shortcuts.run_status, service.runner, run_id, wait_seconds)
 
     @mcp.tool(annotations=READ_ONLY)
     def lab_status(language: Language = "en", refresh: bool = False) -> dict:
@@ -595,12 +818,13 @@ def experiment_server(service):
 
     @mcp.tool(title="Check experiment readiness", annotations=READ_ONLY)
     def check_experiment_readiness(task: Task, channel: Annotated[int, Field(strict=True, ge=1, le=4)] | None = None,
-                                   target_xy: XY | None = None, language: Language = "en") -> dict:
-        """Check only the instruments needed for a new task and explain blockers. For dispense
+                                   target_xy: XY | None = None, language: Language = "en",
+                                   without_nano: bool = False) -> dict:
+        """Check only the required instruments. For printer alone use task=move, without_nano=True. For dispense
         give the pump channel and bed target_xy in mm to check its shifted position and verified Z.
         Manual_pump needs a channel only. Measure_targets checks prerequisites for a fresh A–D
         pair. This creates no run, checks no route and grants no approval."""
-        return service.check_equipment(task, channel, target_xy, language)
+        return service.check_equipment(task, channel, target_xy, language, without_nano=without_nano)
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
     def calculate_tool_coordinates(tool: ToolName, x: float, y: float, z: float | None = None) -> dict:
@@ -610,15 +834,27 @@ def experiment_server(service):
         target = ToolTarget(tool=tool, x=x, y=y, z=z)
         return service.runner.devices.call("resolve_tool_coordinates", target.model_dump(exclude_none=True))
 
+    @mcp.tool(annotations=READ_ONLY)
+    def tool_positions(targets_xy: Annotated[list[XY], Field(max_length=100)] | None = None,
+                       tools: Annotated[list[ToolName], Field(min_length=1, max_length=6)] | None = None) -> dict:
+        """All pump and Raman XY shifts in one call. Optional bed points [[x,y], ...] return printer XY
+        and known pump working Z in mm, in input order. No hardware access or route approval."""
+        selected = tools or ["nozzle", "pump_1", "pump_2", "pump_3", "pump_4", "raman"]
+        return service.runner.devices.call("tool_positions", {"tools": selected, "targets_xy": targets_xy or []})
+
     @mcp.tool
     async def preview_head_move(tool: ToolName, x: float, y: float, z: float, ctx: Context,
-                                speeds: CycleSpeeds | None = None,
-                                language: Literal["en", "hy"] = "en") -> dict | InputRequiredResult:
+                                speeds: CycleSpeeds | None = None, without_nano: bool = False,
+                                clear_saved_mesh: bool = False, language: Literal["en", "hy"] = "en") -> dict | InputRequiredResult:
         """Preview positioning one selected outlet, nozzle or Raman spot over bed XY
         at absolute printer Z, all in mm. Ask for this move's XY/Z speeds. The head
-        stays at the target after approval and movement. Pumps stay off."""
+        stays there. For nozzle or Raman moves without pump communication set without_nano=true.
+        Nano USB can stay connected with pump motor power disconnected."""
         target = ToolTarget(tool=tool, x=x, y=y, z=z)
-        return await start_with_settings(Command(action="head_move", target=target, speeds=speeds, language=language), ctx)
+        cmd = Command(action="head_move", target=target, speeds=speeds, language=language,
+                      without_nano=without_nano, clear_saved_mesh=clear_saved_mesh)
+        result = await start_with_settings(cmd, ctx)
+        return brief_preview(result) if without_nano else result
 
     def captured_images(exposure_stops=None):
         result = service.act(Command(action="capture_camera_pair", exposure_stops=exposure_stops))
@@ -628,7 +864,7 @@ def experiment_server(service):
                               is_error=exposure_stops is not None and run["status"] == "stopped")
         return image_result(run, run["observations"][0], result)
 
-    def image_result(run, pair, result=None):
+    def image_result(run, pair, result=None, *, camera="both", source=None, detect="none", preview=None):
         if (not re.fullmatch("[a-f0-9]{32}", pair["capture_id"]) or len(pair["images"]) != 2
                 or not re.fullmatch("[a-f0-9]{32}", run["id"])):
             raise ValueError("Unexpected camera pair identifiers.")
@@ -640,15 +876,111 @@ def experiment_server(service):
             evidence["registered"] = pair.get("quality") == "ok"
         if "exposure" in pair:
             evidence["exposure"] = pair["exposure"]
-        contents = [json.dumps(evidence)]
+        if source:
+            evidence["source"] = source
+            evidence["shown"] = [1, 2] if camera == "both" else [int(camera)]
+            if "exposure" in evidence:
+                evidence["exposure_log2_s"] = [c["value_log2_s"] for c in evidence.pop("exposure")["cameras"]]
+        overlay = None
+        if detect != "none":
+            try:
+                evidence["measurement"], overlay = shortcuts.camera_analysis(
+                    service.runner, run["id"], pair["capture_id"], detect)
+            except (KeyError, TypeError, OSError, ValueError, RuntimeError) as error:
+                evidence["analysis_error"] = str(error)
+            evidence["view"] = "annotated" if overlay else "original"
+        summary = {**preview, "camera_view": evidence} if preview is not None else evidence
+        contents = [json.dumps(summary, ensure_ascii=False)]
         root = service.runner.root.resolve()
         directory = root / "runs" / run["id"] / "captures" / pair["capture_id"]
         for i, relative in enumerate(pair["images"], 1):
             path = (root / relative).resolve(strict=True)
             if path.parent != directory or path.name not in (f"camera-{i}.jpg", f"camera-{i}.png"):
                 raise ValueError("Unexpected camera artifact path.")
-            contents.append(Image(path=path))
-        return ToolResult(content=contents, structured_content=result or evidence)
+            if camera in ("both", str(i)):
+                contents.append(Image(data=overlay[i-1], format="jpeg") if overlay else Image(path=path))
+        return ToolResult(content=contents, structured_content=result or summary)
+
+    def brief_preview(result):
+        if not isinstance(result, dict) or "run" not in result:
+            return result
+        run = result["run"]
+        output = shortcuts.brief_run(run)
+        if run.get("plan"):
+            output.update(review_details(run))
+            if run["plan"].get("printer_only"):
+                output["printer_only"] = True
+        return output
+
+    def text_result(data):
+        return ToolResult(content=[json.dumps(data, ensure_ascii=False)], structured_content=data)
+
+    @mcp.tool(title="Show the lab cameras")
+    def camera_view(source: Literal["fresh", "latest"] = "fresh", camera: CameraSelection = "both",
+                    detect: Detection = "none", exposure_log2_s: AbsoluteExposure | None = None) -> ToolResult:
+        """Show unedited photos now, or source=latest for saved photos. No movement.
+        Optional detect=markers, glass or droplets uses calibrated full-size frames.
+        Set exposure_log2_s only when asked to change and save both cameras, e.g. -7 for 1/128 s.
+        Omit it to keep the setting. A less negative value is brighter."""
+        if source == "latest":
+            if exposure_log2_s is not None:
+                raise ValueError("Exposure can be changed only with a fresh view.")
+            run, pair = shortcuts.latest_raw_pair(service.runner.store)
+        else:
+            run = service.act(Command(action="capture_camera_pair", exposure_log2_s=exposure_log2_s))["run"]
+            if run["status"] != "completed":
+                return text_result(shortcuts.brief_run(run))
+            pair = run["observations"][0]
+        return image_result(run, pair, camera=camera, source=source, detect=detect)
+
+    @mcp.tool(title="Preview return home")
+    async def preview_home(ctx: Context, speeds: CycleSpeeds | None = None, clear_saved_mesh: bool = False,
+                           without_nano: bool = False, include_camera_view: bool = False,
+                           language: Language = "en") -> ToolResult | InputRequiredResult:
+        """Home to X100 Y222 Z200 mm. Optionally show both fresh raw views now.
+        Only if requested, preview unloading the active saved mesh before motion.
+        without_nano skips Nano communication even with USB connected. Disconnect pump motor power. No firmware homing.
+        One exact approval covers preparation and travel. Nothing moves during preview."""
+        def prepare(cmd, *, require_speeds):
+            if not include_camera_view or not cmd.speeds:
+                return service.act(cmd, require_speeds=require_speeds)
+            photos = service.act(Command(action="capture_camera_pair", language=language))["run"]
+            if photos["status"] != "completed" and (not photos.get("question") or reserves_equipment(photos)):
+                return {"camera_error": shortcuts.brief_run(photos), "status": "camera_unavailable",
+                        "can_request_approval": False}
+            try:
+                result = service.act(cmd, require_speeds=require_speeds)
+            except ValueError as error:
+                result = {"status": "blocked", "message": str(error), "can_request_approval": False}
+            return {**result, "photos": photos}
+
+        cmd = Command(action="home", speeds=speeds, clear_saved_mesh=clear_saved_mesh,
+                      without_nano=without_nano, language=language)
+        result = await start_with_settings(cmd, ctx, execute=prepare)
+        if not isinstance(result, dict):
+            return result
+        photos = result.pop("photos", None)
+        preview = brief_preview(result)
+        if photos and photos["status"] == "completed":
+            return image_result(photos, photos["observations"][0], source="fresh", preview=preview)
+        if photos:
+            preview["camera_error"] = shortcuts.brief_run(photos)
+        return text_result(preview)
+
+    @mcp.tool(title="Preview unloading the active bed mesh")
+    def preview_mesh_clear(language: Language = "en") -> dict:
+        """Unload active bed compensation after approval without moving. Keeps the saved profile.
+        For a request to also go home, use preview_home(clear_saved_mesh=True) instead."""
+        return brief_preview(service.act(Command(action="mesh_only", language=language)))
+
+    @mcp.tool(title="Preview a relative printer move")
+    async def preview_jog(ctx: Context, dx: float = 0, dy: float = 0, dz: float = 0,
+                          speeds: CycleSpeeds | None = None, without_nano: bool = False,
+                          clear_saved_mesh: bool = False, language: Language = "en") -> dict | InputRequiredResult:
+        """Preview a relative move in mm. Positive Z lifts. Use without_nano for isolated printer-only motion."""
+        cmd = Command(action="jog", delta_xyz=[dx, dy, dz], speeds=speeds, language=language,
+                      without_nano=without_nano, clear_saved_mesh=clear_saved_mesh)
+        return brief_preview(await start_with_settings(cmd, ctx))
 
     @mcp.tool(title="Show saved camera photos", annotations=READ_ONLY)
     def view_experiment_images(run_id: CaptureID, capture_id: CaptureID | None = None) -> ToolResult:
@@ -710,7 +1042,7 @@ def experiment_server(service):
         printer. Verify the host fingerprint and enter credentials only in the console.
         Keep it open, then check show_lab_connections. This does not enable or start motion."""
         with service.runner.store.lock:
-            service.runner.require_idle_lab()
+            service.runner.require_idle_lab(camera=False)
             try:
                 return service.open_printer_login()
             except HTTPException as error:
@@ -744,20 +1076,27 @@ def experiment_server(service):
     @mcp.tool
     def refresh_motion_preview(run_id: str) -> dict:
         """Refresh the pose, calibration and readiness for an unapproved route or cycle."""
-        return service.act(Command(action="refresh_motion", run_id=run_id))
+        result = service.act(Command(action="refresh_motion", run_id=run_id))
+        if service.mcp_only:
+            result = service.initial_preview(result["run"])
+            result.update(review_details(result["run"]))
+        return result
 
     @mcp.tool
     async def approve_revision(
-        run_id: str, revision: int, ctx: Context
+        run_id: str, revision: int, ctx: Context,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=20)] = 0,
     ) -> dict | InputRequiredResult:
-        """Approve a revision once. Live equipment requires operator review of the exact route and dose."""
+        """Request operator approval of one displayed revision. Optionally wait up to 20s for a compact result."""
         run = service.runner.store.get(run_id)
         if run["status"] != "awaiting_approval" or run["revision"] != revision:
             raise ValueError("Open the current plan and approve its exact revision.")
+        accepted = False
         if run["mode"] == "hardware":
             plan = run["plan"]
             if plan.get("blockers"):
                 raise ValueError("Resolve the blockers and refresh the preview before approval.")
+            raman_sop.check_before_run(service.runner, run)
             if plan.get("purpose") == "manual_move" and not plan.get("motion_enabled"):
                 raise ValueError("This route is preview-only. Resolve the motion lock and refresh the preview before approval.")
             preview = {
@@ -774,6 +1113,11 @@ def experiment_server(service):
                 )
                 if key in plan
             }
+            title = ("Confirm pump power is disconnected and approve this exact revision"
+                     if plan.get("printer_only") else "Approve this exact revision")
+            if plan.get("raman_sop"):
+                title = ("Հաստատում եմ Ռամանի նշված ստուգումներն ու այս տարբերակը" if run["language"] == "hy" else
+                         "I confirm the listed Raman checks and approve this exact revision")
             question = (
                 f"Approve physical experiment {run_id}, revision {revision}?\n"
                 + (review_details(run).get("review") or json.dumps(preview, ensure_ascii=False))
@@ -792,7 +1136,7 @@ def experiment_server(service):
                                         "properties": {
                                             "value": {
                                                 "type": "boolean",
-                                                "title": "Approve this exact revision",
+                                                "title": title,
                                             }
                                         },
                                         "required": ["value"],
@@ -811,7 +1155,7 @@ def experiment_server(service):
                     reply = await ctx.elicit(
                         question,
                         response_type=bool,
-                        response_title="Approve this exact revision",
+                        response_title=title,
                     )
                 except Exception:
                     if service.mcp_only:
@@ -827,12 +1171,29 @@ def experiment_server(service):
                 accepted = reply.action == "accept" and reply.data is True
             if not accepted:
                 return {"approved": False, "revision": revision}
-        return service.act(Command(action="approve", run_id=run_id, revision=revision))
+        result = {"run": await asyncio.to_thread(
+            service.runner.control, "approve", run_id, revision=revision,
+            isolation_confirmed=run["mode"] == "hardware" and run["plan"].get("printer_only") is True and accepted,
+            raman_confirmed=run["mode"] == "hardware" and bool(run["plan"].get("raman_sop")) and accepted,
+        )}
+        if wait_seconds:
+            return await asyncio.to_thread(shortcuts.run_status, service.runner, run_id, wait_seconds)
+        return result
 
     @mcp.tool
     def answer_question(run_id: str, answer: str) -> dict:
         """Answer the outstanding scientific question for this run."""
         return service.act(Command(action="answer", run_id=run_id, answer=answer))
+
+    @mcp.tool(title="Stop the current experiment")
+    def stop_current_run() -> dict:
+        """Only on a request to stop or cancel the current experiment. Never resumes or approves."""
+        run = service.runner.store.find(reserves_equipment)
+        if not run:
+            return {"mode": service.runner.mode, "status": "idle", "reserved": False}
+        if run["status"] == "desk_open" or run.get("uncertain") or run["status"] in TERMINAL:
+            return shortcuts.brief_run(run)
+        return shortcuts.brief_run(service.runner.control("stop", run["id"]))
 
     @mcp.tool
     def control_experiment(
@@ -874,10 +1235,11 @@ def experiment_server(service):
 
     @mcp.tool
     async def preview_cycle(steps: CycleSteps, ctx: Context, language: Literal["en", "hy"] = "en",
-                            speeds: CycleSpeeds | None = None,
-                            droplet_settings: DropletSettings | None = None) -> dict | InputRequiredResult:
+                            speeds: CycleSpeeds | None = None, droplet_settings: DropletSettings | None = None,
+                            without_nano: StrictBool = False, return_home: StrictBool = True,
+                            continuous: StrictBool = True) -> dict | InputRequiredResult:
         """Preview an ordered experiment without moving or dispensing. Translate the
-        operator's instructions into droplet, pump, move, camera_pair, capture, spectrum or home steps.
+        operator's instructions into droplet, pump, move, path, circle, camera_pair, capture, spectrum or home steps.
         Use droplet for one drop from an outlet, and pump for an explicitly timed pulse.
         Resolve named targets to confirmed bed XY in mm. For every new run, including repeats,
         ask for XY and Z speeds and each participating pump's material, one-droplet power and
@@ -885,11 +1247,57 @@ def experiment_server(service):
         Use camera_pair for two photos at the camera pose on Windows. Capture requires
         registered stereo. Spectrum positions the Raman spot at target_xyz (verified Z),
         then records one detector spectrum with integration_ms, averages, optional serial
-        and excitation_nm. No laser control. The final step returns home.
-        Show the returned route, settings
-        and blockers to the operator. Approval of the exact revision is separate."""
-        return await start_with_settings(Command(action="custom_cycle", steps=steps, language=language, speeds=speeds,
-                                                 droplet_settings=droplet_settings), ctx)
+        and excitation_nm. Optional laser settings are only for simulated 785 nm exposures.
+        Physical laser requests block the entire cycle. The final step returns home by default.
+        Adjacent moves of one tool at the same Z >= 20 mm run continuously by default.
+        Set continuous=false for individual move stops. Explicit path and circle steps always trace continuously.
+        Tool and height changes, home and instrument actions keep separate checks.
+        Only dry positioning may use without_nano (pump power physically disconnected) or return_home=false.
+        Show the full route, settings and blockers. One approval covers the entire revision."""
+        moves = ordered_moves([s.model_dump(exclude_none=True) for s in steps], continuous)
+        return await start_with_settings(Command(action="custom_cycle", steps=moves, language=language, speeds=speeds,
+                                                 droplet_settings=droplet_settings, without_nano=without_nano,
+                                                 return_home=return_home), ctx)
+
+    @mcp.tool(title="Preview dispensing at one or more points")
+    async def preview_dispense(channel: Annotated[int, Field(strict=True, ge=1, le=4)],
+                               targets_xy: Annotated[list[XY], Field(min_length=1, max_length=99)], ctx: Context,
+                               power_pct: Annotated[int, Field(strict=True, ge=1, le=100)] | None = None,
+                               seconds: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] | None = None,
+                               recipe: DropletRecipe | None = None, speeds: CycleSpeeds | None = None,
+                               photos: Literal["none", "after_each", "after_last"] = "none",
+                               language: Language = "en") -> dict | InputRequiredResult:
+        """One pump at ordered bed XY points in mm, then home. Omit power and seconds for one drop per point,
+        or supply both for timed pulses. Request this run's recipe and speeds. Optional photos at the camera pose."""
+        if (power_pct is None) != (seconds is None):
+            raise ValueError("Supply both power_pct and seconds for a timed pulse, or omit both for one droplet.")
+        steps = []
+        for index, xy in enumerate(targets_xy):
+            step = {"action": "droplet", "channel": channel, "target_xy": xy}
+            if power_pct is not None:
+                step.update(action="pump", power_pct=power_pct, seconds=seconds)
+            steps.append(step)
+            if photos == "after_each" or (photos == "after_last" and index == len(targets_xy) - 1):
+                steps.append({"action": "camera_pair"})
+        steps.append({"action": "home"})
+        if len(steps) > 100:
+            raise ValueError("The points, photos and return must fit in 100 steps.")
+        cmd = Command(action="custom_cycle", steps=steps, speeds=speeds, language=language,
+                      droplet_settings={str(channel): recipe} if recipe else None)
+        return brief_preview(await start_with_settings(cmd, ctx))
+
+    @mcp.tool(title="Preview Raman measurements at selected points")
+    async def preview_raman_points(targets_xyz: Annotated[list[XYZ], Field(min_length=1, max_length=99)],
+                                   settings: SpectrumSettings, ctx: Context, speeds: CycleSpeeds | None = None,
+                                   language: Language = "en") -> dict | InputRequiredResult:
+        """Position the Raman spot at each bed XY and verified absolute printer Z in mm,
+        acquire raw detector readings, then home. Keep physical emission off throughout.
+        For a supervised sample use get_raman_sop and a stationary preview_spectrum. Laser settings are simulation only."""
+        steps = [{"action": "spectrum", "target_xyz": target, **settings.model_dump(exclude_none=True)}
+                 for target in targets_xyz]
+        steps.append({"action": "home"})
+        cmd = Command(action="custom_cycle", steps=steps, speeds=speeds, language=language)
+        return brief_preview(await start_with_settings(cmd, ctx))
 
     @mcp.tool
     async def preview_pump(channel: int, power_pct: int, seconds: float, ctx: Context,
@@ -941,7 +1349,7 @@ def experiment_server(service):
         """Only on an explicit request to open AvaSoft 8, launch the configured Windows app
         on the lab computer. It may reserve the spectrometer. Does not request a measurement."""
         with service.runner.store.lock:
-            service.runner.require_idle_lab()
+            service.runner.require_idle_lab(camera=False)
             return avasoft.open_application(service.runner.mode)
 
     @mcp.tool(title="List saved AvaSoft spectra", annotations=READ_ONLY)
@@ -951,49 +1359,151 @@ def experiment_server(service):
         return avasoft_files.catalog(service.runner.root, service.runner.mode, limit)
 
     @mcp.tool(title="Plot a saved AvaSoft spectrum", annotations=READ_ONLY)
-    def read_avasoft_spectrum(file_id: CaptureID,
+    def read_avasoft_spectrum(file_id: CaptureID | None = None,
                               scan: Annotated[int, Field(strict=True, ge=1)] | None = None,
                               trace: Literal["scope", "dark", "reference", "dark_corrected"] = "scope",
                               excitation_nm: Annotated[float, Field(strict=True, ge=1, le=100000)] | None = None,
                               axis: Literal["wavelength_nm", "raman_shift_cm_inverse"] | None = None,
                               include_samples: bool = False) -> ToolResult:
-        """Plot a saved file from list_avasoft_spectra. Default is raw scope and the last
+        """Plot the newest saved AvaSoft export or select a file_id. Default is raw scope and the last
         scan (1-based). Supply verified axis for native RMN8/RMD8. Dark_corrected subtracts
         the saved dark trace. Use excitation_nm only for known wavelength-to-shift conversions.
         Imported files are not fresh measurements. No instrument or approval required."""
         runner = service.runner
+        if file_id is None:
+            files = avasoft_files.catalog(runner.root, runner.mode, 1)["files"]
+            if not files:
+                raise ValueError("No saved AvaSoft export found. Check the folders in avasoft8_status.")
+            file_id = files[0]["file_id"]
         record, columns = avasoft_files.read_export(runner.root, runner.mode, file_id, scan, trace,
                                                     excitation_nm, axis)
         return spectrum_result(record, columns, include_samples)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def read_laser_controller_id(port: laser.PortName | None = None) -> dict:
+        """Check the laser controller's USB adapter and local nameplate by port, e.g. COM10.
+        Omit port to locate the adapter by its saved USB identifier. Never opens a port or sends commands.
+        Report controller_label as a saved label only. Firmware ID, emission and interlock remain unverified."""
+        return service.runner.devices.call("read_laser_controller_id", {"port": port})
+
+    @mcp.tool(annotations=READ_ONLY)
+    def laser_status(adapter_id: Annotated[str, Field(min_length=1, max_length=512)] | None = None) -> dict:
+        """Check laser control support and USB adapter serials without opening any port.
+        Pass a previously matched adapter_id to find its current port without another cable check.
+        Unknown emission or interlock state must be checked locally. Discovery never authorizes control."""
+        return service.runner.devices.call("laser_status", {"adapter_id": adapter_id})
+
+    @mcp.tool
+    def identify_laser_controller(
+        port: Annotated[str, Field(min_length=1, max_length=256)] | None = None,
+        check_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None,
+    ) -> dict:
+        """Match a controller's USB cable by observing removal and return. No serial communication.
+        Start with the connected port from laser_status, then pass just the check_id after each
+        operator-confirmed cable change. Keep the laser safely shut down. Never assigns a device."""
+        return service.runner.devices.call("identify_laser_controller", {"port": port, "check_id": check_id})
+
+    @mcp.tool(title="Show the 785 nm Raman procedure", annotations=READ_ONLY)
+    def get_raman_sop(run_id: CaptureID | None = None, language: Language = "en") -> dict:
+        """Read the full ordered lab SOP before Raman measurements. Optional run_id shows actual progress,
+        outstanding operator checks and the next action. No reservation, device access or laser control."""
+        result = {"mode": service.runner.mode, **raman_sop.procedure(language)}
+        if run_id:
+            result["run"] = raman_sop.progress(service.runner.store.get(run_id))
+        return result
+
+    @mcp.tool(title="Record the local Raman operator's shutdown check")
+    async def finish_raman_measurement(run_id: CaptureID, revision: Annotated[int, Field(strict=True, ge=1)],
+                                       illumination: Literal["observed", "absent", "unknown"],
+                                       end_session: StrictBool, ctx: Context) -> dict | InputRequiredResult:
+        """Record the operator's actual observation after a stationary hardware sample. Never operates equipment.
+        Confirm emission off before releasing the lab. Set end_session=true only after full local shutdown."""
+        runner = service.runner
+        run = runner.store.get(run_id)
+        sid = raman_sop.pending_closeout(run, revision)
+        key = f"raman_off_{run_id}_{revision}_{sid}_{illumination}_{int(end_session)}"
+        title = "I verified emission off locally and confirm this observation"
+        message = (f"Raman {run_id}, revision {revision}, spectrum {sid}. Reported illumination during scan "
+                   f"was {illumination}. Confirm emission is off now and the Laser ON indicator is unlit. "
+                   "The MCP cannot verify or disable the laser. ")
+        message += ("Session ending. Confirm key off and secured, detector off and AvaSoft closed if used."
+                    if end_session else "Session continuing. Keep emission off during handling and motion.")
+        if ctx._is_modern_protocol():
+            reply = (ctx.input_responses or {}).get(key)
+            if reply is None:
+                schema = {"type": "object", "properties": {"value": {"type": "boolean", "title": title}},
+                          "required": ["value"]}
+                return InputRequiredResult(input_requests={key: ElicitRequest(params=ElicitRequestFormParams(
+                    message=message, requested_schema=schema))})
+            accepted = (isinstance(reply, ElicitResult) and reply.action == "accept"
+                        and (reply.content or {}).get("value") is True)
+        else:
+            try:
+                reply = await ctx.elicit(message, response_type=bool, response_title=title)
+                accepted = reply.action == "accept" and reply.data is True
+            except Exception:
+                accepted = False
+        if not accepted:
+            return {"recorded": False, "message": "No operator check received. The lab remains reserved."}
+        return raman_sop.finish(runner, run_id, revision, sid, illumination, end_session)
+
+    def stationary_spectrum(settings, language, raman=None):
+        runner = service.runner
+        goal = "Գրանցել սպեկտրը" if language == "hy" else "Record a stationary detector spectrum"
+        if raman:
+            goal += f" · Raman 785 nm · {raman.role}"
+        created = runner.create(goal, language, protocol="spectrum", spectrum_settings=settings, raman=raman)
+        runner.tick(initial_run=created["id"])
+        run = runner.store.snapshot(created["id"])
+        return {"run": run, **review_details(run)}
+
+    @mcp.tool(title="Preview a simulation of a laser exposure and spectrum")
+    def preview_laser_spectrum(
+        controller_id: str,
+        power_pct: Annotated[int, Field(strict=True, ge=10, le=100)],
+        integration_ms: Annotated[float, Field(strict=True, ge=0.01, le=60000)],
+        averages: Annotated[int, Field(strict=True, ge=1, le=100)] = 1,
+        serial: str | None = None, language: Language = "en",
+    ) -> dict:
+        """Simulate one stationary 785 nm laser exposure during an approved detector scan.
+        Use the simulation controller ID from laser_status. Exposure is integration_ms times
+        averages. Review the exact revision and call approve_revision. Hardware is blocked."""
+        settings = SpectrumSettings(integration_ms=integration_ms, averages=averages, serial=serial,
+                                    excitation_nm=785, laser=LaserExposure(controller_id=controller_id, power_pct=power_pct))
+        if service.runner.mode != "simulation":
+            return laser_blocked(service.runner.mode)
+        return stationary_spectrum(settings, language)
 
     @mcp.tool(title="Preview a detector spectrum")
     def preview_spectrum(integration_ms: Annotated[float, Field(strict=True, ge=0.01, le=60000)],
                          averages: Annotated[int, Field(strict=True, ge=1, le=100)] = 1,
                          serial: str | None = None,
                          excitation_nm: Annotated[float, Field(strict=True, ge=1, le=100000)] | None = None,
+                         raman: raman_sop.RamanRequest | None = None,
                          language: Language = "en") -> dict:
-        """Preview a stationary AvaSpec measurement. No motion, pumps or laser control.
-        Confirm integration time (ms) and averaging. Total integration <= 60 s.
-        Choose a USB serial when multiple detectors are present. Optional excitation_nm
-        is for Raman shift calculation only. Approve this revision separately, then read_spectrum.
-        For a positioned measurement use a spectrum step in preview_cycle."""
+        """Preview a stationary detector measurement. Follow get_raman_sop for 785 nm.
+        Set raman={role: dark, holder: stage or cuvette, working_distance_mm: 4.5 or 9} for three
+        settling scans and a shielded dark. For role=sample supply the same setup and dark_run_id.
+        Omit raman for a raw laser-off background only. No motion, pumps or laser control.
+        Confirm integration (ms) and averages, up to 60 s per reading. Choose serial if needed.
+        Review and approve this revision once, then read_spectrum. excitation_nm only sets the shift axis."""
+        if raman and excitation_nm is None:
+            excitation_nm = 785
         settings = SpectrumSettings(integration_ms=integration_ms, averages=averages, serial=serial,
                                     excitation_nm=excitation_nm)
-        runner = service.runner
-        goal = "Գրանցել սպեկտրը" if language == "hy" else "Record a stationary detector spectrum"
-        created = runner.create(goal, language, protocol="spectrum", spectrum_settings=settings)
-        runner.tick(initial_run=created["id"])
-        run = runner.store.snapshot(created["id"])
-        return {"run": run, **review_details(run)}
+        return stationary_spectrum(settings, language, raman)
 
     @mcp.tool(title="Show a recorded spectrum", annotations=READ_ONLY)
-    def read_spectrum(run_id: CaptureID, spectrum_id: CaptureID | None = None,
-                      include_samples: bool = False) -> ToolResult:
-        """Plot the selected or latest saved spectrum inline. Set include_samples for raw arrays.
-        Reports detector counts, saturation and optional calculated shift. No device access."""
-        run = service.runner.store.get(run_id)
-        record, columns = read_record(service.runner.root, run, spectrum_id)
-        return spectrum_result({"run_id": run_id, **record}, columns, include_samples)
+    def read_spectrum(run_id: CaptureID | None = None, spectrum_id: CaptureID | None = None,
+                      include_samples: bool = False,
+                      trace: Literal["auto", "raw", "dark_corrected"] = "auto") -> ToolResult:
+        """Plot a saved spectrum. Auto uses sample minus matched dark if available, otherwise raw.
+        Set trace=raw for the untouched recording or include_samples for arrays. No device access."""
+        from .operator_spectra import recorded_spectrum
+        record, columns = recorded_spectrum(service.runner, run_id, spectrum_id, trace)
+        if record.get("raman_sop_version"):
+            record["raman_sop"] = raman_sop.progress(service.runner.store.get(record["run_id"]))
+        return spectrum_result(record, columns, include_samples)
 
     def spectrum_result(record, columns, include_samples):
         evidence = dict(record)
@@ -1007,6 +1517,10 @@ def experiment_server(service):
         """Generate one explicitly synthetic spectral fixture in simulation mode only."""
         return service.act(Command(action="spectral_fixture"))
 
+    from .operator_tools import register_operator_tools
+    register_operator_tools(mcp, service, start_with_settings, brief_preview, image_result, text_result)
+    from .focus_tools import register_focus_tools
+    register_focus_tools(mcp, service, start_with_settings, brief_preview)
     return mcp
 
 
@@ -1021,8 +1535,9 @@ def summaries(runner):
     return rows
 
 
-def app_for(runner, *, worker=True, mcp_only=False):
-    service = Service(runner, mcp_only=mcp_only)
+def app_for(runner, *, worker=True, mcp_only=False, port=None):
+    url = f"http://127.0.0.1:{port}/live" if type(port) is int and 1 <= port <= 65535 else None
+    service = Service(runner, mcp_only=mcp_only, viewer_url=url)
     mcp_app = experiment_server(service).http_app(path="/")
     @asynccontextmanager
     async def lifespan(app):
@@ -1057,6 +1572,8 @@ def app_for(runner, *, worker=True, mcp_only=False):
     async def missing(req, err):
         return JSONResponse({"detail": "Experiment not found."}, status_code=404)
 
+    from .live_camera import mount_viewer
+    mount_viewer(app, runner)
     app.mount("/mcp", mcp_app)
     if mcp_only:
         return app

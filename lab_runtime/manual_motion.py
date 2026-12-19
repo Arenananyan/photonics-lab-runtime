@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+HOME_XYZ = (100, 222, 200)
 ToolName = Literal["nozzle", "pump_1", "pump_2", "pump_3", "pump_4", "raman"]
 
 

@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$FirstId,
     [Parameter(Mandatory=$true)][string]$SecondId,
     [string]$Directory,
-    [ValidateSet('Capture','Status','Lower','Replay')][string]$Operation = 'Capture',
+    [ValidateSet('Capture','Status','Lower','Replay','Live')][string]$Operation = 'Capture',
     [ValidateRange(1,4)][int]$Stops = 1,
     [switch]$UseBaseline,
     [double]$FirstExposure,
@@ -48,36 +48,59 @@ function Await-Operation($op, [Type]$type) {
     return $task.GetAwaiter().GetResult()
 }
 function RelativeSeconds { return [Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency }
-function Write-CameraImage($frame, $path) {
-    if ($frame.Format.Subtype -eq 'MJPG' -and $frame.BufferMediaFrame.Buffer) {
-        [IO.File]::WriteAllBytes($path, [CameraJpeg]::Copy($frame.BufferMediaFrame.Buffer))
-        return
-    }
-    $bitmap = $frame.VideoMediaFrame.SoftwareBitmap
-    if (!$bitmap -or $bitmap.PixelWidth -ne 1920 -or $bitmap.PixelHeight -ne 1080) {
-        throw 'Expected a Full HD software bitmap or MJPEG buffer.'
-    }
-    $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]::new()
-    $converted = $null
+function Write-CameraImages($samples, $path, $wire = $null) {
+    # Queue both live JPEG encodes before waiting. Still captures use a single
+    # full-resolution sample and retain their original timing and format checks.
+    $pending = @()
     try {
-        $encoderType = [Windows.Graphics.Imaging.BitmapEncoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
-        $encoder = Await-Operation ($encoderType::CreateAsync($encoderType::JpegEncoderId,$stream)) $encoderType
-        if ($bitmap.BitmapPixelFormat -ne 'Bgra8') {
-            $converted = [Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::Convert(
-                $bitmap,[Windows.Graphics.Imaging.BitmapPixelFormat,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::Bgra8)
-            $bitmap = $converted
+        foreach ($frame in $samples) {
+            $job = @{}
+            $pending += $job
+            if ($frame.Format.Subtype -eq 'MJPG' -and $frame.BufferMediaFrame.Buffer) {
+                $job.bytes = [CameraJpeg]::Copy($frame.BufferMediaFrame.Buffer)
+                continue
+            }
+            $bitmap = $frame.VideoMediaFrame.SoftwareBitmap
+            if (!$bitmap -or ($null -eq $wire -and ($bitmap.PixelWidth -ne 1920 -or $bitmap.PixelHeight -ne 1080))) {
+                throw 'Expected a Full HD software bitmap or MJPEG buffer.'
+            }
+            $job.stream = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]::new()
+            $encoderType = [Windows.Graphics.Imaging.BitmapEncoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+            $job.encoder = Await-Operation ($encoderType::CreateAsync($encoderType::JpegEncoderId,$job.stream)) $encoderType
+            if ($bitmap.BitmapPixelFormat -ne 'Bgra8') {
+                $job.converted = [Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::Convert(
+                    $bitmap,[Windows.Graphics.Imaging.BitmapPixelFormat,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::Bgra8)
+                $bitmap = $job.converted
+            }
+            $job.encoder.SetSoftwareBitmap($bitmap)
+            $job.ready = $job.encoder.FlushAsync()
         }
-        $encoder.SetSoftwareBitmap($bitmap)
-        $null = Await-Operation ($encoder.FlushAsync())
-        $stream.Seek(0)
-        $inputStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
-        try {
-            $outputStream = [IO.File]::Create($path)
-            try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
-        } finally { $inputStream.Dispose() }
+        foreach ($job in $pending) {
+            if ($null -ne $job.bytes) {
+                if ($null -ne $wire) {
+                    $wire.Write([int]$job.bytes.Length)
+                    $wire.Write([byte[]]$job.bytes)
+                } else { [IO.File]::WriteAllBytes($path, $job.bytes) }
+                continue
+            }
+            $null = Await-Operation $job.ready
+            $job.stream.Seek(0)
+            $inputStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($job.stream)
+            try {
+                if ($null -ne $wire) {
+                    $wire.Write([int]$job.stream.Size)
+                    $inputStream.CopyTo($wire.BaseStream)
+                } else {
+                    $outputStream = [IO.File]::Create($path)
+                    try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+                }
+            } finally { $inputStream.Dispose() }
+        }
     } finally {
-        if ($converted) { $converted.Dispose() }
-        $stream.Dispose()
+        foreach ($job in $pending) {
+            if ($job.converted) { $job.converted.Dispose() }
+            if ($job.stream) { $job.stream.Dispose() }
+        }
     }
 }
 function Read-Exposure($control, $id) {
@@ -119,20 +142,52 @@ function Open-AssignedCamera($id,$exclusive) {
     return $capture
 }
 function Start-SharedReader($capture,$id) {
-    $sources = @($capture.FrameSources | ForEach-Object { $_.Value } | Where-Object {
-        $_.Info.SourceKind -eq 'Color' -and $_.CurrentFormat.Subtype -eq 'MJPG' -and
-        $_.CurrentFormat.VideoFormat.Width -eq 1920 -and $_.CurrentFormat.VideoFormat.Height -eq 1080
+    $color = @($capture.FrameSources | ForEach-Object { $_.Value } | Where-Object {
+        $_.Info.SourceKind -eq 'Color'
     })
+    $formats = @($color | ForEach-Object {
+        $fmt = $_.CurrentFormat
+        "$($fmt.Subtype) $($fmt.VideoFormat.Width)x$($fmt.VideoFormat.Height)"
+    })
+    # Prefer native MJPEG. The shared frame server may supply decoded color
+    # instead, which Write-CameraImages accepts as a Full HD software bitmap.
+    $sources = @($color | Where-Object {
+        ($_.CurrentFormat.VideoFormat.Width -eq 1920 -and $_.CurrentFormat.VideoFormat.Height -eq 1080) -or
+            ($Operation -eq 'Live' -and $_.CurrentFormat.VideoFormat.Width -ge 320)
+    } | Sort-Object { $_.CurrentFormat.Subtype -ne 'MJPG' })
+    $attempts = @()
     foreach ($source in $sources) {
-        $reader = Await-Operation ($capture.CreateFrameReaderAsync($source)) ([Windows.Media.Capture.Frames.MediaFrameReader])
-        try {
-            if ((Await-Operation ($reader.StartAsync()) ([Windows.Media.Capture.Frames.MediaFrameReaderStartStatus])) -eq 'Success') {
-                return $reader
+        $resize = $Operation -eq 'Live' -and $source.CurrentFormat.Subtype -ne 'MJPG'
+        # Try a preview-sized BGRA frame first, then the native reader if the
+        # driver declines the format during either creation or startup.
+        while ($true) {
+            $reader = $null
+            try {
+                if ($resize) {
+                    $inputSize = $source.CurrentFormat.VideoFormat
+                    $previewSize = [Windows.Graphics.Imaging.BitmapSize,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::new()
+                    $previewSize.Width = [math]::Min(1280, [int]$inputSize.Width)
+                    $previewSize.Height = 2 * [math]::Round($inputSize.Height * $previewSize.Width / $inputSize.Width / 2)
+                    $op = $capture.CreateFrameReaderAsync($source, 'BGRA8', $previewSize)
+                } else {
+                    $op = $capture.CreateFrameReaderAsync($source)
+                }
+                $reader = Await-Operation $op ([Windows.Media.Capture.Frames.MediaFrameReader])
+                $status = Await-Operation ($reader.StartAsync()) ([Windows.Media.Capture.Frames.MediaFrameReaderStartStatus])
+                if ($status -eq 'Success') { return $reader }
+                $attempts += "$($source.CurrentFormat.Subtype)=$status"
+            } catch {
+                if (!$resize) {
+                    if ($reader) { $reader.Dispose() }
+                    throw
+                }
             }
-        } catch { $reader.Dispose(); throw }
-        $reader.Dispose()
+            if ($reader) { $reader.Dispose() }
+            if (!$resize) { break }
+            $resize = $false
+        }
     }
-    throw "Camera ${id} has no shared Full HD MJPEG reader."
+    throw "Camera ${id} has no shared Full HD reader. Color formats: $($formats -join ', '). Starts: $($attempts -join ', ')."
 }
 function Confirm-Exposure($capture,$id,$target) {
     $observed = Read-Exposure $capture.VideoDeviceController.Exposure $id
@@ -157,7 +212,7 @@ try {
     foreach ($id in @($FirstId, $SecondId)) {
         $capture = Open-AssignedCamera $id $writing
         $captures += $capture
-        if ($Operation -ne 'Capture') {
+        if ($Operation -notin 'Capture','Live') {
             $control = $capture.VideoDeviceController.Exposure
             $controls += $control
             $before += Read-Exposure $control $id
@@ -220,6 +275,31 @@ try {
         $readers += Start-SharedReader $captures[$i] $ids[$i]
         if ($writing) { Confirm-Exposure $captures[$i] $ids[$i] $targets[$ids[$i]] }
     }
+    if ($Operation -eq 'Live') {
+        # Write two length-prefixed JPEGs per update. No files or exposure writes.
+        $wire = [System.IO.BinaryWriter]::new([Console]::OpenStandardOutput())
+        try {
+            $deadline = (RelativeSeconds) + 8.0
+            while ((RelativeSeconds) -lt $deadline) {
+                for ($i=0; $i -lt 2; $i++) {
+                    $sample = $readers[$i].TryAcquireLatestFrame()
+                    if (!$sample) { continue }
+                    if ($frames[$i]) { $frames[$i].Dispose() }
+                    $frames[$i] = $sample
+                }
+                if ($frames[0] -and $frames[1]) {
+                    Write-CameraImages $frames $null $wire
+                    for ($i=0; $i -lt 2; $i++) {
+                        $frames[$i].Dispose()
+                        $frames[$i] = $null
+                    }
+                    $wire.Flush()
+                    $deadline = (RelativeSeconds) + 8.0
+                } else { [System.Threading.Thread]::Sleep(1) }
+            }
+            throw 'The live camera pair stopped delivering images.'
+        } finally { $wire.Dispose() }
+    }
     if ($writing) { Start-Sleep -Milliseconds 450 }
     $start = RelativeSeconds
     $deadline = $start + 5.0
@@ -248,7 +328,7 @@ try {
                 $offset = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 - $read
                 for ($i=0; $i -lt 2; $i++) {
                     if ($writing) { Confirm-Exposure $captures[$i] $ids[$i] $targets[$ids[$i]] }
-                    Write-CameraImage $frames[$i] (Join-Path $Directory ('camera-{0}.jpg' -f ($i+1)))
+                    Write-CameraImages @($frames[$i]) (Join-Path $Directory ('camera-{0}.jpg' -f ($i+1)))
                 }
                 $result.frame_times = @(($t0 + $offset),($t1 + $offset))
                 $result.system_relative_ticks_100ns = $ticks

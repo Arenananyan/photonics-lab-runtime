@@ -518,6 +518,9 @@ class Camera:
         if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", run_id):
             raise ValueError("Invalid run ID.")
         stops = args.get("exposure_stops")
+        absolute = args.get("exposure_log2_s")
+        if absolute is not None and (type(absolute) is not int or not -13 <= absolute <= -1 or stops is not None):
+            raise ValueError("Use an absolute exposure of -13 to -1 log2 seconds without relative reduction.")
         if stops is not None and (type(stops) is not int or not 1 <= stops <= 4):
             raise ValueError("Lower exposure by 1 to 4 stops.")
         with self.lock:
@@ -534,6 +537,8 @@ class Camera:
                     ids = ["sim-left", "sim-right"]
                     targets = self._exposure_targets(ids)
                     meta = {"frame_times": [started, started]}
+                    if absolute is not None:
+                        targets = dict.fromkeys(ids, absolute)
                     if stops is not None:
                         new_targets = {ident: max(-13, targets.get(ident, -5) - stops) for ident in ids}
                         if any(new_targets[ident] >= targets.get(ident, -5) for ident in ids):
@@ -550,6 +555,8 @@ class Camera:
                 elif self.mode == "hardware" and platform.system() == "Windows":
                     suffix = "jpg"
                     targets = self._exposure_targets(ids)
+                    if absolute is not None:
+                        targets = dict.fromkeys(ids, absolute)
                     if stops is not None:
                         meta = windows_driver.adjust_external_exposure(ids, stops=stops, directory=directory,
                                                                      baseline_targets=targets or None)
@@ -558,7 +565,7 @@ class Camera:
                     else:
                         meta = capture_external_pair(ids, directory)
                 elif self.mode == "hardware" and platform.system() == "Darwin":
-                    if stops is not None:
+                    if stops is not None or absolute is not None:
                         raise ValueError("Camera exposure control is available on Windows and in simulation.")
                     if not all(ids) or ids[0] == ids[1]:
                         raise ValueError("Select two distinct camera IDs.")
@@ -584,19 +591,22 @@ class Camera:
                 }
                 if "system_relative_ticks_100ns" in meta:
                     record["system_relative_ticks_100ns"] = meta["system_relative_ticks_100ns"]
-                if stops is not None or meta.get("exposure_targets"):
+                if absolute is not None or stops is not None or meta.get("exposure_targets"):
                     selected = meta["exposure_targets"]
                     if (set(selected) != set(ids) or len(meta["cameras"]) != 2 or
+                            (absolute is not None and selected != dict.fromkeys(ids, absolute)) or
                             [cam["id"] for cam in meta["cameras"]] != ids or
                             any(cam["auto"] is not False or cam["value_log2_s"] != selected[cam["id"]]
                                 for cam in meta["cameras"])):
                         raise ValueError("Could not verify manual exposure on both assigned cameras.")
                     record["exposure"] = {"cameras": meta["cameras"], "targets_log2_s": selected}
+                    if absolute is not None:
+                        record["exposure"]["requested_log2_s"] = absolute
                     if stops is not None:
                         record["exposure"]["requested_reduction_stops"] = stops
                 (directory / "evidence.json").write_text(json.dumps(record, allow_nan=False))
                 directory.replace(final)
-                if stops is not None:
+                if stops is not None or absolute is not None:
                     self._save_exposure(selected)
                 return record
 

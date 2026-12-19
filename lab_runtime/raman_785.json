@@ -1,0 +1,158 @@
+{
+  "version": "785-1",
+  "sources": {
+    "lab": "SOP_Raman spectrometer_785nm.docx • AvaRaman D Bundle §§1–9, figures 1–7",
+    "guide": "How to perform Raman measurements.pdf • setup and measurements, PDF pp. 1–4",
+    "avasoft": "020379-AvaSoft 8 Manual.pdf • rev. 6-06, §§4.3 and 4.11, PDF pp. 34, 36, 40, 46, 118–123",
+    "system": "020437-AvaRAMAN manual-2-00.pdf • rev. 2-00, safety and §§1–2, PDF pp. 3–6, 9–12",
+    "probe": "021023-785nm Integrated Raman Probe - Operation Manual.pdf • rev. 1-01, §§1, 3–6, PDF pp. 3–11"
+  },
+  "steps": [
+    {
+      "id": "safety",
+      "owner": "operator",
+      "refs": [
+        "system pp. 3–4, 10",
+        "probe §§1, 3, 5"
+      ],
+      "en": "Only a trained operator may supervise this 785 nm Class 3B setup. Inform everyone, restrict access, use warning signs and lights, and verify door and system interlocks, emergency stop, labels and covers. Wear the required certified 785 nm eyewear with top and side shields (probe §3 specifies ND ≥5 at 785 nm and ≤1 at 600 nm). Contain direct, scattered and reflected light away from eyes and skin. Remove reflective hazards and check fire risk. Stop if any safeguard or laser state is uncertain.",
+      "hy": "785 նմ, դաս 3B համակարգը կարող է շահագործել միայն վերապատրաստված մասնագետը։ Տեղեկացրեք ներկաներին, սահմանափակեք մուտքը, ստուգեք ազդանշանները, դռների և համակարգի արգելափակումները, վթարային անջատիչը, պիտակներն ու ծածկերը։ Կրեք վերևից և կողքերից պաշտպանող հավաստագրված ակնոց (զոնդի §3՝ ND ≥5՝ 785 նմ, ≤1՝ 600 նմ)։ Կանխեք աչքերի և մաշկի ճառագայթումը, անդրադարձը և հրդեհի վտանգը։ Անորոշության դեպքում կանգ առեք։"
+    },
+    {
+      "id": "connections",
+      "owner": "operator",
+      "refs": [
+        "lab §§1–3",
+        "probe §§4–5",
+        "system §§1.1, 1.3, 2"
+      ],
+      "en": "Begin with emission and key off. Verify the correct supply, secure probe cable and clean, connected optical fiber for this instrument. Never disconnect a live probe. Check key availability, sample holder and installed lens. Connect the detector by USB, power it on and check for steady green. A missing or blinking power indication needs attention before continuing.",
+      "hy": "Սկսեք անջատված ճառագայթմամբ և բանալիով։ Ստուգեք սնուցումը, զոնդի մալուխը, մաքուր և միացված օպտիկական մանրաթելը, բանալին, նմուշի պահիչն ու ոսպնյակը։ Գործող զոնդը մի անջատեք։ Դետեկտորը միացրեք USB-ով, միացրեք սնուցումը և ստուգեք կայուն կանաչ լույսը։ Առանց դրա մի շարունակեք։"
+    },
+    {
+      "id": "stabilize",
+      "owner": "operator",
+      "refs": [
+        "lab §§2–3, fig. 3",
+        "probe §§5–5.2",
+        "system §2",
+        "avasoft §§4.3.4.2, 4.3.4.4, 4.11.2"
+      ],
+      "en": "For the lab’s separate controller the operator uses the key only for warm-up. Keep emission disabled and verify the Laser ON indicator is dark. Allow 20–30 minutes for stabilization. Leave the lab's configured probe shutter unchanged. A shutter position, USB identity, elapsed time or a different model’s LED convention cannot verify this controller’s emission or interlock. AvaSoft Laser Control sets TTL timing. Its optional shutter setting needs compatible hardware. Neither establishes USB control of the IPS unit. The probe manual specifies LCU for USB, so do not assume Save Dark disables this laser.",
+      "hy": "Լաբորատորիայի առանձին կարգավորիչի տաքացման համար օգտագործվում է միայն բանալին։ Ճառագայթումը պահեք անջատված, ստուգեք, որ Laser ON ցուցիչը մարած է։ Սպասեք 20–30 րոպե։ Մի փոխեք զոնդի փականի դիրքը։ USB նույնացումը, ժամաչափը կամ այլ մոդելի ցուցիչը չեն հաստատում ճառագայթման կամ արգելափակման վիճակը։ AvaSoft-ի Laser Control-ը կարգավորում է TTL-ի ժամանակները։ Փականի գործառույթը պահանջում է համատեղելի սարք։ IPS-ի USB կառավարման համար ձեռնարկը նշում է LCU-ն։ Մի ենթադրեք, որ Save Dark-ը անջատում է լազերը։"
+    },
+    {
+      "id": "detector",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §3, fig. 4",
+        "guide pp. 2–3",
+        "system §2",
+        "avasoft §4.11.3.1–2"
+      ],
+      "en": "Check the detector serial, wavelength calibration and temperature stability. For a TE-cooled detector verify cooling and allow stabilization (the system guide gives 1–2 min). Use one detector client. In AvaSoft 8 check Activated and the RamanScope plug-in under File → Tools for Plug In Accessories. If unavailable, check power and USB before reopening. For MCP release AvaSoft’s connection and verify the selected AvaSpec in the preview. Confirm nominal 785 nm. Exact wavelength calibration with a PTFE cap is a separate AvaSoft procedure, never implied by saving a dark.",
+      "hy": "Ստուգեք դետեկտորի համարը, ալիքի երկարության չափաբերումը և ջերմաստիճանը։ Սառեցվող սարքի համար ստուգեք սառեցումն ու կայունացումը (մոտ 1–2 րոպե)։ Օգտագործեք մեկ ծրագիր։ AvaSoft 8-ում ստուգեք Activated կարգավիճակն ու RamanScope հավելումը File → Tools for Plug In Accessories բաժնում։ Խնդրի դեպքում ստուգեք սնուցումն ու USB-ն և վերաբացեք։ MCP-ի համար ազատեք AvaSoft-ի կապը և ստուգեք ընտրված AvaSpec-ը։ Հաստատեք անվանական 785 նմ-ը։ PTFE-ով ճշգրիտ չափաբերումը մութ ֆոնի գրանցումից առանձին է։"
+    },
+    {
+      "id": "geometry",
+      "owner": "operator",
+      "refs": [
+        "lab §§1, 4, 7, fig. 5",
+        "probe §§5–6",
+        "guide pp. 2–4"
+      ],
+      "en": "Choose the closed cuvette holder or the 3D stage for a solid or supported droplet. Identify the fitted 4.5 or 9 mm lens and its reference surface. A working distance is not printer Z. The probe guide’s contact spacer is a different configuration. Verify clearance and sample alignment with emission off. Only use a reflective substrate, including the lab’s optional gold slide, with approved reflection containment. Use a known reference when appropriate for an unknown sample.",
+      "hy": "Ընտրեք փակ կյուվետապահը կամ 3D հարթակը կաթիլի կամ պինդ նմուշի համար։ Ստուգեք 4.5 կամ 9 մմ ոսպնյակը և հաշվարկի մակերեսը։ Աշխատանքային հեռավորությունը տպիչի Z-ը չէ։ Կոնտակտային միջադիրը այլ կարգավորում է։ Անջատված ճառագայթմամբ ստուգեք անվտանգ հեռավորությունն ու դիրքը։ Անդրադարձնող հենարան, այդ թվում՝ ոսկեպատ ապակի, կիրառեք միայն հաստատված պաշտպանությամբ։ Անհայտ նմուշի դեպքում անհրաժեշտության դեպքում կիրառեք հայտնի հղումային նմուշ։"
+    },
+    {
+      "id": "settings",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §§5–7",
+        "guide pp. 3–4",
+        "avasoft §§4.3, 4.11.2",
+        "probe §5"
+      ],
+      "en": "Choose integration time and averages explicitly. The guide suggests 3,000 ms as a starting point and the lab usually uses one average. These are examples. In Scope use the shortest useful unsaturated integration, check sample damage risk and average if needed. Avoid automatic exposure search. MCP records unsmoothed counts. AvaSoft smoothing depends on the slit. The controller display reads current. Never infer optical power or select a laser setting from it. Any illuminated trial requires separate review and local supervision.",
+      "hy": "Հստակ ընտրեք ինտեգրման ժամանակն ու միջինացումների քանակը։ 3000 մվ և մեկ միջինացումը օրինակներ են։ Scope-ում ընտրեք առանց հագեցման ամենակարճ օգտակար ժամանակը, գնահատեք նմուշի վնասման վտանգը։ Ավտոմատ որոնում մի կիրառեք։ MCP-ն պահպանում է չհարթեցված տվյալները, AvaSoft-ի հարթեցումը կախված է ճեղքից։ Կարգավորիչը ցույց է տալիս հոսանքը։ Դրանից լազերի հզորություն մի հաշվարկեք կամ ընտրեք։ Լուսավորմամբ փորձը պահանջում է առանձին ստուգում և տեղում հսկողություն։"
+    },
+    {
+      "id": "settle",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §§3, 5, fig. 6",
+        "guide p. 4",
+        "avasoft §4.11.2"
+      ],
+      "en": "At the final detector settings confirm emission off and exclude room light from the detector with the approved setup. Leave the probe shutter as configured. In AvaSoft select Start, look for the yellow scan indicator and wait several readings. In an approved MCP dark run three settling readings precede the saved dark. With ambient light present or uncertain, request only a raw background.",
+      "hy": "Վերջնական կարգավորումներով ստուգեք, որ ճառագայթումն անջատված է, և հաստատված եղանակով փակեք սենյակի լույսի մուտքը դետեկտոր։ Փականը մի փոխեք։ AvaSoft-ում սեղմեք Start, ստուգեք դեղին ցուցիչը և սպասեք մի քանի չափում։ Հաստատված MCP չափման ժամանակ մութ ֆոնից առաջ կատարվում է երեք կայունացնող ընթերցում։ Եթե լուսամեկուսացումը հայտնի չէ, պահեք միայն սովորական ֆոն։"
+    },
+    {
+      "id": "dark",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §5",
+        "guide p. 4",
+        "avasoft §§4.3, 4.11.2–3"
+      ],
+      "en": "Save Dark and wait for the AvaSoft confirmation, acknowledge it and inspect Scope minus Dark. In MCP review the saved reference, saturation flags and the last settling reading minus dark. Do not use a saturated or unstable reference. Repeat after integration or processing changes. For MCP also match serial, averaging, optical setup and wavelength grid. Confirm conditions have stayed stable. A blank slide, unshielded background and old unclassified scans cannot replace a dark.",
+      "hy": "Պահպանեք մութ ֆոնը Save Dark կոճակով, սպասեք հաստատմանը, սեղմեք OK և ստուգեք Scope minus Dark-ը։ MCP-ում ստուգեք գրանցումը, հագեցումը և վերջին կայունացնող ընթերցման ու մութ ֆոնի տարբերությունը։ Անկայուն կամ հագեցած ֆոն մի օգտագործեք։ Կարգավորումների փոփոխությունից հետո կրկնեք։ Համադրեք սարքը, միջինացումը, օպտիկան և ալիքի երկարությունների ցանցը։ Դատարկ ապակին, չմեկուսացված կամ անհայտ ֆոնը չեն փոխարինում մութ ֆոնին։"
+    },
+    {
+      "id": "position",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §§4, 7",
+        "guide p. 4",
+        "probe §§3, 5–6"
+      ],
+      "en": "Keep emission off while placing or moving the sample. Close the cuvette holder, or align and focus at the desired stage location. Check the actual lens spacing and all tool clearances locally. For a move review the XY and Z speeds, offsets, route and absolute heights. Recheck focus at each site. A comparison of valid stationary spectra may guide focus. No autonomous physical focus sweep is available.",
+      "hy": "Նմուշի տեղադրման կամ տեղափոխման ժամանակ ճառագայթումը պահեք անջատված։ Փակեք կյուվետապահը կամ հավասարեցրեք և ֆոկուսացրեք նմուշը։ Տեղում ստուգեք հեռավորությունը և բոլոր գործիքների ազատ անցումը։ Շարժման համար ստուգեք XY և Z արագությունները, շեղումները, երթուղին ու բացարձակ բարձրությունները։ Յուրաքանչյուր կետում վերստուգեք ֆոկուսը։ Ֆիզիկական ավտոմատ Z սկանավորումը հասանելի չէ։"
+    },
+    {
+      "id": "sample",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §7, fig. 7",
+        "guide p. 4",
+        "avasoft §4.11",
+        "probe §§3, 5"
+      ],
+      "en": "Review the exact stationary sample settings and matched dark. In AvaSoft use RamanScope with dark correction. For MCP only the detector runs after approval. The trained operator manages any illumination locally under the verified procedure and setting, with emission off while waiting. Never substitute a detector-only run for an automated laser request. Movement, interruptions or uncertain conditions require stopping and checking locally. A software stop cannot turn this laser off.",
+      "hy": "Ստուգեք անշարժ նմուշի կարգավորումներն ու համապատասխան մութ ֆոնը։ AvaSoft-ում օգտագործեք RamanScope-ը մութ ֆոնի հանմամբ։ Հաստատումից հետո MCP-ն գործարկում է միայն դետեկտորը։ Ճառագայթումը տեղում կառավարում է մասնագետը հաստատված ընթացակարգով՝ սպասելիս այն անջատած։ Լազերի ավտոմատ կառավարման խնդրանքը մի փոխարինեք միայն դետեկտորի չափմամբ։ Շարժման, ընդհատման կամ անորոշության դեպքում կանգ առեք և ստուգեք տեղում։ Ծրագրային կանգը չի անջատում լազերը։"
+    },
+    {
+      "id": "quality",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §§6–7",
+        "guide p. 4",
+        "avasoft §§4.3.12, 4.11.2–3",
+        "probe §5.2"
+      ],
+      "en": "After the reading the operator disables emission and checks the Laser ON indicator is dark before further handling or motion. Check for saturation, drift, weak signal and damage. Inspect raw wavelength data and the sample minus dark versus Raman shift in cm⁻¹. Use Scale for display only. Keep glass or solvent blanks separate. If unsatisfactory, review settings and repeat the applicable dark and sample steps with fresh approval. Never auto-retry or identify a material from peak ranks.",
+      "hy": "Ընթերցումից հետո մասնագետն անջատում է ճառագայթումը և մինչև շարժվելը ստուգում, որ Laser ON ցուցիչը մարած է։ Ստուգեք հագեցումը, շեղումը, թույլ ազդանշանը և վնասումը։ Դիտեք հում տվյալներն ու մութ ֆոնի հանմամբ սպեկտրը ըստ Ռամանի շեղման (սմ⁻¹)։ Scale-ը փոխում է միայն տեսքը։ Ապակու կամ լուծիչի ֆոնը պահեք առանձին։ Անհրաժեշտության դեպքում վերանայեք կարգավորումներն ու նոր հաստատմամբ կրկնեք չափումները։ Ինքնաբերաբար մի կրկնեք և գագաթներից մի որոշեք նյութը։"
+    },
+    {
+      "id": "save",
+      "owner": "operator_and_mcp",
+      "refs": [
+        "lab §8",
+        "avasoft §4.11.3.3–7, 17–20"
+      ],
+      "en": "Save the spectrum and method before ending the session. In AvaSoft use File → Save or Export for the selected live data and choose the format and location (RMN8 raw, RMD8 corrected). MCP keeps the raw CSV, serial, settings, timestamps and saturation, and a separate corrected CSV for a valid matched sample. Preserve the dark ID and document sample, geometry, operator illumination conditions and limitations. A saved graph alone omits the data.",
+      "hy": "Ավարտելուց առաջ պահեք սպեկտրն ու մեթոդը։ AvaSoft-ում ընտրեք File → Save կամ Export, նշեք ձևաչափն ու տեղը (RMN8 հում, RMD8 ուղղված)։ MCP-ն պահպանում է հում CSV-ն, սարքը, կարգավորումները, ժամանակը, հագեցումը, իսկ համապատասխան չափման համար՝ նաև ուղղված CSV-ն։ Պահեք մութ ֆոնի համարը, նմուշի, դիրքի, լուսավորման ու սահմանափակումների տվյալները։"
+    },
+    {
+      "id": "shutdown",
+      "owner": "operator",
+      "refs": [
+        "lab §9",
+        "probe §5.2",
+        "system pp. 4, 10"
+      ],
+      "en": "At session end verify emission disabled and Laser ON unlit. Never toggle an already-off or uncertain control. Turn the key off and secure it, switch off the spectrometer, then close AvaSoft if used. Disconnect only as needed after shutdown. Record the operator’s confirmation. On a fault follow the local emergency procedure immediately, without waiting for chat or acquisition to finish.",
+      "hy": "Աշխատանքի ավարտին հաստատեք, որ ճառագայթումն անջատված է և Laser ON ցուցիչը մարած։ Մի սեղմեք արդեն անջատված կամ անորոշ վիճակում գտնվող կոճակը։ Անջատեք և ապահով պահեք բանալին, անջատեք սպեկտրաչափը, ապա փակեք AvaSoft-ը, եթե օգտագործել եք։ Մալուխներն անհրաժեշտության դեպքում անջատեք միայն դրանից հետո։ Գրանցեք մասնագետի հաստատումը։ Խափանման դեպքում անմիջապես հետևեք տեղական վթարային ընթացակարգին՝ չսպասելով չատին։"
+    }
+  ]
+}

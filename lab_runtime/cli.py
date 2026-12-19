@@ -12,7 +12,7 @@ from .runner import Runner
 from .science import Codex, ReplayScientist
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode", choices=["simulation", "hardware"], default="simulation"
@@ -21,11 +21,11 @@ def main():
     parser.add_argument("--port", type=int, default=8874)
     interface = parser.add_mutually_exclusive_group()
     interface.add_argument("--mcp-only", dest="mcp_only", action="store_true", default=True,
-                           help="Serve only the local MCP endpoint for Codex chat (default).")
+                           help="Serve local MCP tools and the local camera viewer without the dashboard (default).")
     interface.add_argument("--with-dashboard", dest="mcp_only", action="store_false",
                            help="Also enable the legacy browser interface and its local REST API.")
     parser.add_argument("--data", type=Path, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.mode == "hardware" and args.scientist == "replay":
         parser.error("The replay scientist is available only in simulation.")
     root = (
@@ -50,7 +50,7 @@ def main():
     except BaseException:
         devices.close()
         raise
-    uvicorn.run(app_for(runner, mcp_only=args.mcp_only), host="127.0.0.1", port=args.port, access_log=False)
+    uvicorn.run(app_for(runner, mcp_only=args.mcp_only, port=args.port), host="127.0.0.1", port=args.port, access_log=False)
 
 
 if __name__ == "__main__":

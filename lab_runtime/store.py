@@ -16,6 +16,8 @@ class Store:
             db, isolation_level=None, check_same_thread=False, timeout=10
         )
         self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        self.version = 0
         self.conn.executescript("""
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
@@ -28,6 +30,7 @@ class Store:
     @contextmanager
     def tx(self):
         with self.lock:
+            before = self.conn.total_changes
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self
@@ -35,6 +38,9 @@ class Store:
             except BaseException:
                 self.conn.execute("ROLLBACK")
                 raise
+            if self.conn.total_changes != before:
+                self.version += 1
+                self.changed.notify_all()
 
     def write(self, run):
         self.conn.execute(
@@ -73,12 +79,46 @@ class Store:
             ]
             return run
 
+    def find(self, predicate):
+        """Read newest first and stop decoding history as soon as a match is found."""
+        with self.lock:
+            for (state,) in self.conn.execute("SELECT state FROM runs ORDER BY rowid DESC"):
+                run = json.loads(state)
+                if predicate(run):
+                    return run
+        return None
+
     def runs(self):
         with self.lock:
             return [
                 json.loads(r[0])
                 for r in self.conn.execute("SELECT state FROM runs ORDER BY rowid DESC")
             ]
+
+    def recent_observations(self, key, limit, rid=None):
+        """Read just the newest matching records without decoding the entire journal."""
+        with self.lock:
+            runs = ([self.get(rid)] if rid else
+                    (json.loads(row[0]) for row in self.conn.execute("SELECT state FROM runs ORDER BY rowid DESC")))
+            found = []
+            for run in runs:
+                if run.get("chat_deleted"):
+                    continue
+                for obs in reversed(run.get("observations", [])):
+                    if obs.get(key):
+                        found.append((run, obs))
+                        if len(found) == limit:
+                            return found
+            return found
+
+    def recent_events(self, rid, limit, before):
+        with self.lock:
+            self.get(rid)
+            data = self.conn.execute(
+                "SELECT seq,at,kind,detail FROM events WHERE run=? AND (? IS NULL OR seq<?) "
+                "ORDER BY seq DESC LIMIT ?", (rid, before, before, limit))
+            return [{"seq": seq, "at": at, "kind": kind, "detail": json.loads(detail)}
+                    for seq, at, kind, detail in data]
 
     def close(self):
         self.conn.close()

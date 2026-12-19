@@ -10,9 +10,9 @@ import sys
 import time
 
 if __package__:
-    from .printer_policy import DEFAULT_Z_SPEED, REPORT_ROUNDOFF, SafetyError, check_execution_state, check_state, fixed_z_offset, firmware_speed_limits, mesh_active, number, plan, plan_absolute, plan_xy_start, same_position, startup_zero_report, travel_limits, xyz
+    from .printer_policy import DEFAULT_Z_SPEED, REPORT_ROUNDOFF, SafetyError, check_execution_state, check_state, fixed_z_offset, firmware_speed_limits, mesh_active, number, plan, plan_absolute, plan_path, plan_xy_start, same_position, startup_zero_report, travel_limits, xyz
 else:  # Embedded in the remote watchdog process.
-    from printer_policy import DEFAULT_Z_SPEED, REPORT_ROUNDOFF, SafetyError, check_execution_state, check_state, fixed_z_offset, firmware_speed_limits, mesh_active, number, plan, plan_absolute, plan_xy_start, same_position, startup_zero_report, travel_limits, xyz
+    from printer_policy import DEFAULT_Z_SPEED, REPORT_ROUNDOFF, SafetyError, check_execution_state, check_state, fixed_z_offset, firmware_speed_limits, mesh_active, number, plan, plan_absolute, plan_path, plan_xy_start, same_position, startup_zero_report, travel_limits, xyz
 
 SOCKET_PATH = '/tmp/klippy_uds'
 LOCK_PATH = '/tmp/photonics-simple-motion.lock'
@@ -188,12 +188,25 @@ def emergency_stop(path=SOCKET_PATH):
             api.close()
 
 
+def path_digest(prepared):
+    return hashlib.sha256(prepared['script'].encode('ascii')).hexdigest()
+
+
+def prepare_path_request(state, request):
+    """Rebuild locally from geometry. Refuse even rounding or lead-in differences."""
+    prepared = plan_path(state, request['path'], request['speed_mm_s'])
+    if path_digest(prepared) != request['expected_program_sha256']:
+        raise SafetyError('Continuous path changed since preview; preview again')
+    return prepared
+
+
 def execute(api, objects, request, stop, poll_interval=POLL_INTERVAL):
     """Keep the device lock and monitor each clearance waypoint on the same socket."""
     state, stamp = snapshot(api, objects)
     if 'expected_limits_mm' in request and request['expected_limits_mm'] != travel_limits(state):
         raise SafetyError('Firmware travel limits changed since preview; preview again')
-    prepared = (plan_absolute(state, request['target'], request['speed_mm_s'], clearance_path=request.get('clearance_path', False),
+    prepared = (prepare_path_request(state, request) if request.get('action') == 'path' else
+                plan_absolute(state, request['target'], request['speed_mm_s'], clearance_path=request.get('clearance_path', False),
                               z_speed=request.get('z_speed_mm_s'))
                 if request.get('action') == 'absolute-move' else
                 plan_xy_start(state) if request.get('action') == 'xy-start' else
@@ -235,6 +248,10 @@ def execute(api, objects, request, stop, poll_interval=POLL_INTERVAL):
 def monitor_script(api, objects, prepared, state, stamp, stop, poll_interval, deadline=None, waypoint=False):
     motion_limits = state.get('motion_limits')
     telemetry_objects = polling_objects(objects)
+    # A closed path may finish exactly where it began. Require fresh evidence
+    # of a queued program in addition to M400 and the final stationary pose.
+    before_path = (number(state['toolhead'].get('print_time'), 'Toolhead print time')
+                     if 'path' in prepared else None)
     samples = []
     max_query_seconds = 0.0
     queried_at = None
@@ -249,7 +266,7 @@ def monitor_script(api, objects, prepared, state, stamp, stop, poll_interval, de
         startup_open = True
         # motion_report caches the stationary endpoint for up to 250 ms. Seeing
         # that sample after dispatch does not establish motion on the new leg.
-        at_cached_start = waypoint
+        at_cached_start = waypoint or before_path is not None
         startup_zero_seen = False
         attempted = True
         move_id = api.send('gcode/script', {'script': prepared['script']})
@@ -294,6 +311,9 @@ def monitor_script(api, objects, prepared, state, stamp, stop, poll_interval, de
                 if (not allow_zero and same_position(queued, prepared['end']) and same_position(live, prepared['end'])
                         and state['motion_report']['live_velocity'] <= 0.001):
                     check_execution_state(state, prepared, stationary=True)
+                    if (before_path is not None and
+                            number(state['toolhead'].get('print_time'), 'Toolhead print time') <= before_path):
+                        raise SafetyError('No advance in printer motion time for the path')
                     return {'ok': True, 'reported_position': live, 'eventtime': stamp, 'commands': len(prepared['targets']),
                             'watchdog': 'active during execution', 'simulated': False,
                             'startup_zero_report_seen': startup_zero_seen}
@@ -420,6 +440,29 @@ def execute_home(api, objects, request, stop, poll_interval=POLL_INTERVAL):
                 'message': 'Inspect printer; manual recovery required. Do not automatically retry.'}
 
 
+def saved_mesh_identity(mesh):
+    """Bind a session-only unload to the reviewed active mesh and its stored profile."""
+    if not mesh_active(mesh):
+        raise SafetyError('No active bed mesh to unload')
+    profile = mesh['profile_name']
+    profiles = mesh.get('profiles')
+    if (not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', profile) or not isinstance(profiles, dict)
+            or not isinstance(profiles.get(profile), dict)):
+        raise SafetyError('Save the current bed mesh at the printer before unloading it.')
+    points = profiles[profile].get('points')
+    if points is not None and mesh.get('probed_matrix') is not None and points != mesh['probed_matrix']:
+        raise SafetyError('The active bed mesh does not match its saved profile.')
+    data = json.dumps(mesh, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return {'profile': profile, 'sha256': hashlib.sha256(data.encode()).hexdigest()}
+
+
+def check_mesh_request(request, start, mesh):
+    if 'expected_mesh' in request:
+        if (not same_position(start, request['expected_start'])
+                or saved_mesh_identity(mesh) != request['expected_mesh']):
+            raise SafetyError('Bed mesh or printer position changed. Preview again.')
+
+
 def validate_request(request):
     if not isinstance(request, dict):
         raise SafetyError('Invalid request')
@@ -429,11 +472,22 @@ def validate_request(request):
             'mesh-load': {'action', 'profile'},
             'absolute-preview': {'action', 'target', 'speed_mm_s'},
             'absolute-move': {'action', 'target', 'speed_mm_s', 'expected_start'},
+            'path': {'action', 'path', 'speed_mm_s', 'expected_start', 'expected_limits_mm',
+                       'expected_z_offset_mm', 'expected_program_sha256'},
             'home-preview': {'action', 'axes'},
             'home': {'action', 'axes', 'expected_start', 'expected_homed_axes', 'homing_signature'},
             'preview': {'action', 'steps', 'speed_mm_s'},
             'run': {'action', 'steps', 'speed_mm_s', 'expected_start'}}
     optional = {'z_speed_mm_s'} if action in ('preview', 'run') else set()
+    if action == 'mesh-clear' and ('expected_mesh' in request or 'expected_start' in request):
+        keys[action] |= {'expected_mesh', 'expected_start'}
+        xyz(request.get('expected_start'), 'Expected start')
+        identity = request.get('expected_mesh')
+        if (not isinstance(identity, dict) or set(identity) != {'profile', 'sha256'}
+                or not isinstance(identity['profile'], str) or not isinstance(identity['sha256'], str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', identity['profile'])
+                or not re.fullmatch(r'[a-f0-9]{64}', identity['sha256'])):
+            raise SafetyError('Invalid reviewed mesh')
     if action in ('absolute-preview', 'absolute-move'):
         optional |= {'clearance_path'}
         if request.get('clearance_path') is True and 'z_speed_mm_s' in request:
@@ -447,6 +501,11 @@ def validate_request(request):
         optional |= {'expected_z_offset_mm'}
     if action not in keys or not keys[action] <= set(request) or not set(request) <= keys[action] | optional:
         raise SafetyError('Unsupported action or fields')
+    if action == 'path':
+        digest = request['expected_program_sha256']
+        if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+            raise SafetyError('Invalid reviewed path digest')
+        xyz(request['expected_start'], 'Expected start')
     if action == 'mesh-load' and (not isinstance(request['profile'], str) or
                                  not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', request['profile'])):
         raise SafetyError('Invalid mesh profile name')
@@ -460,7 +519,7 @@ def handle(request, path=SOCKET_PATH, lock_path=LOCK_PATH):
         return {'ok': confirmed, 'stop_requested': True, 'stop_confirmed': confirmed}
     lock = api = None
     try:
-        if action in ('run', 'absolute-move', 'home', 'xy-start', 'mesh-clear', 'mesh-load'):
+        if action in ('run', 'absolute-move', 'path', 'home', 'xy-start', 'mesh-clear', 'mesh-load'):
             # Protect against concurrent simplified runners; other printer apps
             # do not participate in this lock and must remain idle.
             lock = open(lock_path, 'a')
@@ -475,7 +534,7 @@ def handle(request, path=SOCKET_PATH, lock_path=LOCK_PATH):
         objects = query_objects(api)
         if action == 'home':
             return execute_home(api, objects, request, lambda: emergency_stop(path))
-        if action in ('run', 'absolute-move', 'xy-start'):
+        if action in ('run', 'absolute-move', 'path', 'xy-start'):
             return execute(api, objects, request, lambda: emergency_stop(path))
         state, stamp = snapshot(api, objects)
         if action == 'status':
@@ -496,6 +555,7 @@ def handle(request, path=SOCKET_PATH, lock_path=LOCK_PATH):
         offset = fixed_z_offset(state)
         start, _ = check_state(state, stationary=True, z_offset=offset, allow_mesh_z_correction=True)
         mesh_active(state.get('bed_mesh'))  # Require a valid report before changing it.
+        check_mesh_request(request, start, state['bed_mesh'])
         script = 'BED_MESH_CLEAR' if action == 'mesh-clear' else 'BED_MESH_PROFILE LOAD=' + request['profile']
         try:
             api.call('gcode/script', {'script': script})
@@ -505,6 +565,10 @@ def handle(request, path=SOCKET_PATH, lock_path=LOCK_PATH):
             active = mesh_active(after.get('bed_mesh'))
             if action == 'mesh-clear' and active:
                 raise SafetyError('Mesh still active after clear; inspect before retrying')
+            if 'expected_mesh' in request:
+                name = request['expected_mesh']['profile']
+                if (after['bed_mesh'].get('profiles') or {}).get(name) != state['bed_mesh']['profiles'][name]:
+                    raise SafetyError('Saved bed mesh profile changed during unload')
             if action == 'mesh-load' and (not active or after['bed_mesh']['profile_name'] != request['profile']):
                 raise SafetyError('Unexpected loaded mesh; inspect before retrying')
             end, _ = check_state(after, stationary=True, z_offset=offset, allow_mesh_z_correction=True)

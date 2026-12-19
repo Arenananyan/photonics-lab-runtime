@@ -6,6 +6,22 @@ Control the local lab from Codex chat in English or Armenian. One MCP server coo
 
 [Aren Ananyan](https://github.com/Arenananyan) and [Yerem](https://github.com/haknuza).
 
+## Start on another computer
+
+Clone this repository on the computer connected to the instruments. These commands install the runtime in a local environment, register the Codex plugin and start an offline simulation.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -e .
+codex plugin marketplace add .
+codex plugin add photonics-lab@photonicsai-lab
+.\.venv\Scripts\python start_lab.py
+```
+
+On macOS or Linux use `python3 -m venv .venv` and `.venv/bin/python` for the two Python commands after that. Keep the server running. In a new Codex chat select **Photonics Lab** and ask “Show the 785 nm Raman SOP and tell me which mode I’m in.”
+
+For the same equipment, follow the [matching bench setup](examples/matching-bench/README.md). It includes the outlet heights, tool shifts and a two-camera A–D reference. The starter uses port 8876 for the plugin. New installations begin with motion and dispensing disabled.
+
 ## Run the simulation
 
 Use Python 3.12 or newer on the same computer as Codex. These PowerShell commands start an offline replay with synthetic equipment.
@@ -27,17 +43,93 @@ codex plugin marketplace add .
 codex plugin add photonics-lab@photonicsai-lab
 ```
 
-Select **Photonics Lab** in a new Codex chat. Start with “Show my lab connections and tell me how to connect missing equipment” or “Ցույց տուր սարքերի կապը” and verify the mode before requesting an experiment.
+Select **Photonics Lab** in a new Codex chat. Ask for the action directly in English or Armenian. The service labels simulated and hardware results. A basic request needs no preliminary connection scan.
 
-| Ask in chat | What the server does |
+| Ask in chat | Direct tool |
 | --- | --- |
-| Show connections and how to fix the printer | `show_lab_connections` shows labeled states, hardware or simulation, the current reservation and setup instructions. Hosts with MCP Apps show an expandable panel. Text works independently. |
-| Find the Nano, cameras and spectrometer | `discover_lab_devices` lists local candidates, camera assignments and USB serials. It never assigns devices. |
-| Can pump 2 reach this sample? | `check_experiment_readiness` checks device, permission, shift, height and travel prerequisites for a dispense. `preview_cycle` checks the full route. |
-| Show both cameras | `capture_camera_pair` takes two fresh pictures on request. `view_experiment_images` shows a saved pair without taking new pictures. |
-| Move the Raman spot over a slide | `calculate_tool_coordinates` resolves the shift. `preview_head_move` prepares a motion-only plan. |
-| Plot the latest AvaSoft export | `list_avasoft_spectra` and `read_avasoft_spectrum` read saved files even when the USB detector is absent. |
-| Review or stop a run | `inspect_experiment` returns its revision, journal and evidence. `control_experiment` supports pause, resume and stop. `all_pumps_off` requests a pump stop. |
+| What can I ask for? | `lab_commands()` lists installed tools by group. Add `category="cameras"` or `search="pump"` and `details=true` for parameters. |
+| Open live cameras | `live_camera_view(open_browser=true)` opens the viewer on the lab computer. Without the flag it returns the link. |
+| Where is the printer head? | `printer_position()` reads the current XYZ directly. `printer_status()` reports position, limits, homed axes, motion state and mesh. Display readings expire in five seconds. `refresh=true` bypasses this cache. Physical actions always recheck live state. |
+| Show connections and help me connect the printer | `show_lab_connections` gives a visual guide and a text summary. `discover_lab_devices` lists unassigned candidates on request. |
+| Show the raw camera views | `camera_view()` captures two unedited frames. `camera="1"` or `"2"` displays one. `source="latest"` returns an archived pair without hardware access. |
+| Find the glass and droplets | `camera_view(detect="droplets")` registers and measures a fresh pair. If measurement fails, it still returns the originals. Other options are `glass` and `markers`. |
+| Give me the shifts at two points | `tool_positions` converts ordered bed XY points for the nozzle, four pumps and Raman spot. Missing working Z remains unknown. |
+| Raise the head 5 mm, printer only | `preview_jog(dz=5, without_nano=true)` requests the speeds and previews the relative move. `preview_head_move` accepts absolute coordinates. |
+| Show both cameras, clear the mesh and go home without the Nano | `preview_home` combines fresh photos with one review of a stationary mesh unload and travel. |
+| Unload just the active bed mesh | `preview_mesh_clear` previews a stationary operation. No movement or recalibration occurs. |
+| One drop from pump 2 at each point, then photos | `preview_dispense` takes ordered bed XY points, optional timed power and seconds, and `photos="after_last"` or `"after_each"`. It returns home. |
+| Record raw detector spectra at these XYZ points | `preview_raman_points` collects laser-off readings and returns home. Use `get_raman_sop` for supervised sample measurements. |
+| Show the 785 nm procedure | `get_raman_sop()` gives ordered instructions. Pass a run ID for its checks, results and next action. |
+| Show my latest spectrum | `read_spectrum()` selects the latest recorded detector scan. `read_avasoft_spectrum()` selects the newest saved export. |
+| How is the run going? | `run_status()` follows the active or latest run. Set `wait_seconds` up to 20 on it or `approve_revision` to wait for a result. `inspect_experiment` returns the complete journal. |
+| Stop the current experiment | `stop_current_run()` targets the current reservation. `control_experiment` selects a specific run. `all_pumps_off` requests a pump stop. |
+
+### Direct commands
+
+A lab chat uses the installed MCP tools. If the requested operation is unavailable, report the reason. Software maintenance is a separate task. Do not run shell commands or change a device profile to get through a blocker.
+
+| Request | Tool |
+| --- | --- |
+| Check only one instrument | `printer_status`, `pump_status`, `camera_status` or `raman_status`. Use `list_pump_ports`, `list_cameras` or `list_spectrometers` for targeted discovery. |
+| Find tip positions over the bed | `tool_locations` converts a supplied or live printer pose to tool XY. `calibration_summary` gives shifts, heights and speed limits. |
+| Move to Z5 and keep X and Y | `preview_move_axes(z=5)`. Use `preview_waypoints` for several nozzle or Raman positions and a return home. |
+| Change a pending move | `revise_motion_preview` takes the exact run ID and revision. Change the destination, jog, isolation, speeds or mesh unload. Review the new revision before approval. |
+| Position without dispensing | `preview_pump_position`, `preview_camera_position` or `preview_raman_position`. |
+| Dose in order at the same point | `preview_pump_sequence(target_xy=[100,100], channels=[1,4])` previews one drop per listed channel. Repeated numbers mean repeated drops. Use `preview_cycle` for different timed doses. |
+| Find A–D or measure glass | `detect_markers`, `detect_glass` and `detect_droplets` return annotated measurements where available. `pixels_to_bed` and `bed_to_pixels` use the marked plane of a saved pair. |
+| Visit a numbered droplet | `preview_target_move`, `preview_dispense_on_droplets` and `preview_raman_on_droplets` use an exact saved pair. Supply selected matched IDs and the original traces if used. Confirm unchanged slide placement and verified heights. |
+| Follow an experiment | `reservation_status`, `show_run_review`, `experiment_events`, `experiment_report`, `list_camera_captures` and `list_spectra` read the journal. |
+| Pause, resume or cancel | `pause_current_run`, `resume_current_run` or `cancel_preview` for an exact pending revision. `preview_repeat` asks for new settings and a new approval. |
+| Stop a device | `stop_pump` targets one channel. Interrupting a dose requests all outputs off. `stop_motion` and `stop_spectrum` apply to the matching step of a lab run. Active motion interruption requests printer emergency shutdown. Check the acknowledgement and inspect interrupted actions. |
+| Analyze saved spectra | `spectrum_peaks` ranks local maxima by prominence in recorded samples. `convert_raman_axis` converts wavelength to shift or back using known excitation. |
+
+### Live browser view
+
+Open the [local viewer](http://127.0.0.1:8876/live) on the lab computer. Click **View lab pair** to show the two commissioned cameras together. This button appears when the hardware service has two distinct camera IDs. It uses the lab driver and sends the two views to that tab over loopback. No microphone or video recording is involved. `live_camera_status` reports the number of pairs sent. Use **Stop cameras**, close the tab or call `stop_live_cameras` before taking a measurement or photo. Only one tab can hold the assigned pair. A camera-dependent experiment and the viewer cannot take the devices from each other.
+
+The Windows driver uses the two assigned A4Tech PnP IDs. The macOS driver uses AVFoundation camera IDs. For the Linux live viewer set `LAB_CAMERA_1` and `LAB_CAMERA_2` to distinct V4L2 device paths, preferably stable links under `/dev/v4l/by-id/`. Live view targets 720p for responsive paired monitoring. The FPS readout measures frames displayed after the first image arrives. If your viewer is already open during an update, stop both cameras and refresh the page to load the new viewer. Use the capture and measurement tools for time-stamped experiment evidence.
+
+For other cameras, choose **Setup** or share the single [Photonics Live HTML file](lab_runtime/mcp_ui/Photonics%20Live.html). The standalone file can run without the service. Click **Start cameras**, grant access and confirm two distinct sources. Some browsers show one device in the first permission prompt. Use **Connect camera 2** if needed. Click **Start live view**. Select **Off** for a single view. The browser picker can access real local video even in a simulated lab. Its streams can only be released in the tab. The brightness control affects the display only.
+
+### Move with only the printer
+
+Ask “Move the nozzle to X100 Y100 Z20 with only the printer, XY 30 and Z 10 mm/s.” For a relative move, ask “Lift the head 5 mm without the Nano, XY 30 and Z 10 mm/s.” No camera, pump or spectrometer connection is required. A missing Nano never silently changes a normal move into an isolated move. For a read-only check, use `check_experiment_readiness(task="move", without_nano=true)` without creating an experiment.
+
+You can leave the Nano connected by USB. Ask "Move the head to X100 Y100 Z20 without using the pumps, XY 30 and Z 10 mm/s." Use `without_nano=true` for printer-only home, jog, axis moves, camera positioning, nozzle or Raman positioning, waypoints, circles and motion-only cycles. The move does not scan serial ports, open the Nano or send pump commands. An active Nano serial session, pump pulse or instrument desk still prevents the move.
+
+Disconnect power from all four pump motors and check the entire path before approving the exact route. USB presence cannot establish motor power. This mode cannot dispense or acquire a spectrum. Refresh an unapproved preview after a service restart. Ordinary runs keep their usual interlocks.
+
+**One approval per path.** Use a single `preview_waypoints` for ordered XYZ points or `preview_circle` for a circle. The service checks the full path before approval. Open and closed paths use the same continuous motion planner. In `preview_waypoints` and `preview_cycle`, adjacent moves of one tool at a fixed Z of at least 20 mm share one printer program. Set `continuous=false` for individual move stops. Height or tool changes, clearance moves, home and instrument actions retain their own checks. A changed route requires a new review. The operator confirms the isolated pump power and clear path in the same approval form. Use `revise_motion_preview` to change speeds or isolation on a pending dry path. If blocked, keep the route together and resolve the reported issue. Do not send one request per point.
+
+This `preview_circle` example visits the center, traces a continuous circle at Z200 and finishes on the rim.
+
+```json
+{
+  "center_xyz": [100, 100, 200],
+  "radius_mm": 30,
+  "visit_center": true,
+  "speeds": {"xy_mm_s": 30, "z_mm_s": 30},
+  "without_nano": true,
+  "return_home": false
+}
+```
+
+The first rim point is X130 Y100. The default direction is counterclockwise. Set `clockwise=true` for the other direction. The default 96 straight segments share one printer program with one final wait. Set `segments` to choose 3–97. The controller can adjust speed through turns. Continuous circles require absolute Z of at least 20 mm to preserve travel clearance. A same-height straight approach to the rim runs in the same program. A requested center visit can run in that same program. Height changes and the return home keep separate checks. The watchdog monitors the printer during the trace. The default return home is still enabled unless a dry route explicitly requests `return_home=false`. Pump, camera and spectrum actions cannot opt out of their normal checks or return home.
+
+To dedicate a service to isolated operation, launch with `LAB_PRINTER_ONLY=1`, `LAB_PUMP_PORT` unset, and both `LAB_ALLOW_DISPENSE=0` and `LAB_ALLOW_MANUAL_PUMP=0`. Keep pump power physically disconnected for that session. The printer still requires a working motion connection, homed axes and motion permission.
+
+The combined home request in chat corresponds to one `preview_home` call with these example inputs.
+
+```json
+{
+  "speeds": {"xy_mm_s": 30, "z_mm_s": 10},
+  "without_nano": true,
+  "include_camera_view": true,
+  "clear_saved_mesh": true
+}
+```
+
+The two photos are taken at the current position. The camera option defaults to off. Home means the lab position X100 Y222 Z200 mm. This action does not perform firmware homing. When explicitly requested, the preview includes unloading an active saved mesh. Approval binds the mesh identity, initial pose, waypoints and speeds. The watchdog checks the saved profile and stationary position, then the service recalculates the route after unloading. A mismatch prevents travel. No profile is deleted. No new approval is needed when the planned preparation and route still match.
 
 **Try a combined sequence in simulation.** Ask “Use one droplet from pump 2 at X100 Y100, take a photo from each camera, position the Raman head there at Z5, record one spectrum at 100 ms, then go home.” Supply the speeds and droplet settings for the current experiment. The following is a simulation example of the inputs Codex sends to `preview_cycle`.
 
@@ -54,7 +146,7 @@ Select **Photonics Lab** in a new Codex chat. Start with “Show my lab connecti
 }
 ```
 
-The local endpoint is `http://127.0.0.1:8876/mcp/`. By default the service exposes only MCP. The optional `--with-dashboard` switch exists for older installations. There is no website step in the chat workflow.
+The local endpoint is `http://127.0.0.1:8876/mcp/`. The service exposes MCP and the standalone viewer at `/live` by default. The optional `--with-dashboard` switch exists for older installations. There is no website step in the chat workflow.
 
 ### Preview and approve a run
 
@@ -90,6 +182,8 @@ Each executable movement or pulse goes through the same
 to see the current view, a registered pair (`capture_registered_pair`) for
 measurement, or glass and drop detection (`inspect_slide`).
 
+For a brighter or repeatable raw view on Windows, use `camera_view(exposure_log2_s=-7)` for 1/128 second, for example. The device must support the setting. Both cameras are checked before the level is saved. Increase the value by one to double exposure time. A plain `camera_view()` reuses the last verified settings without another reduction.
+
 When the slide is overexposed, `camera_exposure_status` reads the controls
 available on each assigned camera while the lab is idle. Ask to lower both
 cameras by one stop, or specify 1–4 stops. On Windows, `set_camera_exposure`
@@ -116,7 +210,22 @@ the outlet shift and verified working Z. Review the route and pulse at each
 target and approve that revision once. A site-specific Z applies at its
 recorded coordinates. [Outlet height and site setup](lab_runtime/hardware/README.md#instrument-commissioning)
 
-**Set up your own camera calibration.** Place this bench's `bed-plane.json`
+**Recalibrate the existing A-D bed map.** With the printer stationary at the
+camera pose, take two consecutive raw pairs using `camera_view`. Keep all four
+dots visible. Call `calibrate_cameras()` to review the fit from the earlier
+pair and the independent check on the later one. Verify the A-D labels and
+physical coordinates in both views. To save a requested recalibration, call
+`calibrate_cameras(confirm_revision=...)` with the exact `proposed_revision`.
+The tool refuses stale reviews, an occupied lab, ambiguous dots, camera swaps
+and a failed second view or capture. It keeps the previous JSON beside the
+active profile and reuses the original templates. Check a fresh pair with
+`detect_markers` after saving. The reported repeat error measures consistency
+between captures. It does not establish absolute accuracy or sample height.
+Calibration sends no device commands and never authorizes movement.
+
+#### Set up your own camera calibration
+
+Place this bench's `bed-plane.json`
 and its template PNG under `target-calibration/` in the hardware service's
 data directory. You can also set `LAB_TARGET_BED_PROFILE` to the absolute
 JSON path and keep the PNG beside it. Keep the local frames, camera IDs and
@@ -151,15 +260,87 @@ shared physical bench requires a separate authenticated operator connection.
 
 Use `avasoft8_status` to check the desktop application, USB detection and recording folders separately. The Windows service looks for `avasoft8.exe` in the AvaSoft8 desktop folder, including a nested AvaSoft8 folder. For a custom installation, set `LAB_AVASOFT8_EXE` to the absolute executable path. To allow `open_avasoft8`, check the installed software's provenance and set `LAB_AVASOFT8_SHA256` to the verified executable fingerprint in the local launcher. The tool accepts no arbitrary command or path. It opens the native program only on request while the bench is idle. AvaSoft may hold the detector until its session ends.
 
-**Plot saved files.** Put recordings under `Documents/AvaSoft`, `Documents/AvaSoft8`, or the service's `avasoft` data folder. Set `LAB_AVASOFT_DATA` to include one more absolute directory. Simulation reads only its own data folder. Choose a returned file ID from `list_avasoft_spectra`. Ask `read_avasoft_spectrum` for the displayed file, the trace and optionally the scan (1-based, defaults to last). The reader accepts labeled ASCII scope/Raman tables, AvaSoftX scope CSV exports and single-channel AVS82/AVS84 containers with four float arrays. The maximum input size is 32 MiB per file.
+**Plot saved files.** Put recordings under `Documents/AvaSoft`, `Documents/AvaSoft8`, or the service's `avasoft` data folder. Set `LAB_AVASOFT_DATA` to include one more absolute directory. Simulation reads only its own data folder. Omit the file ID for the newest saved export, or choose a file ID from `list_avasoft_spectra`. Ask `read_avasoft_spectrum` for the displayed file, the trace and optionally the scan (1-based, defaults to last). The reader accepts labeled ASCII scope/Raman tables, AvaSoftX scope CSV exports and single-channel AVS82/AVS84 containers with four float arrays. The maximum input size is 32 MiB per file.
 
 For native RMN8/RMD8 confirm the stored axis in nm or Raman shift in cm⁻¹. The default trace is the stored scope channel. Select `dark_corrected` to subtract the stored dark trace. For unsupported native or multi-channel files, use **File → Convert File To → ASCII** in AvaSoft 8 with headers and one channel. Imported data retains its source, file hash and scan number. The service never treats a saved file as a fresh acquisition.
 
 **Acquire a spectrum.** The Windows service uses a compatible 64-bit AvaSpec SDK, normally `C:\Program Files\AvaSoftX\avaspecx64.dll`. Set `LAB_AVASPEC_DLL` for another verified absolute DLL path. A 32-bit AvaSoft 8 installation can coexist with this 64-bit driver. Release the detector in any application holding it.
 
-Use `preview_spectrum` for a stationary reading without motion, or add a `spectrum` step with sample X/Y and verified absolute printer Z to a cycle. Confirm integration time in ms and averages. Specify the USB serial when multiple devices are present. The service binds that serial to the preview and rechecks it before acquisition. Each spectrum is limited to 1–100 averages and at most 60 seconds of total integration.
+**For 785 nm Raman measurements** follow `get_raman_sop()` in English or Armenian. Review the lens and holder, local safety checks and actual detector settings. For a shielded dark use `preview_spectrum` with `raman.role="dark"`, the holder and fitted working distance. One revision covers three settling readings and one saved dark. Check the residual and saturation with `read_spectrum`. For a stationary sample use `raman.role="sample"` with the same settings and its `dark_run_id`. An ordinary background cannot replace the dark.
+
+The software keeps the raw CSV and writes a separate corrected CSV only for compatible, unsaturated data. Use `read_spectrum(trace="raw")` for original counts. After a hardware sample the trained operator verifies emission off locally and reports the outcome via `finish_raman_measurement`. Neither detector acquisition nor stopping software can switch off this laser. Physical laser control and autonomous focus sweeps remain unavailable.
+
+For raw readings with emission off, use `preview_spectrum` without a Raman role at the current position, or a `spectrum` step with sample X/Y and verified absolute printer Z in a cycle. Confirm integration time in ms and averages. Specify the USB serial when multiple devices are present. The service binds that serial to the preview and rechecks it before acquisition. Each reading is limited to 1–100 averages and at most 60 seconds of total integration.
 
 Approve the exact revision. After acquisition use `read_spectrum` to show the plot and saturation count. Set `include_samples` for the arrays. Each output CSV is checked against the journal hash. The detector records wavelength and counts. Supply a verified `excitation_nm` only to calculate the Raman shift. Neither a detector reading nor a positioning move turns on a laser. Verify focus and detector performance on the actual instrument before interpreting measurements.
+
+### Check the laser USB cable and rehearse a scan
+
+Ask “Read the laser controller ID on COM10” to call `read_laser_controller_id(port="COM10")`. This read-only tool checks the operating system's USB inventory. It never opens a serial port, sends bytes, requests a measurement or reserves the lab. On other platforms use the exact port name from `laser_status()`.
+
+When the data directory contains a local `laser-label.json`, the tool compares the current USB vendor ID, product ID and serial against the recorded adapter. Omitting `port` locates the unique matching adapter even if its port number changed. A missing, ambiguous, reassigned or pump port cannot inherit a label. The optional record below is an example. Use the exact `adapter_id` from a confirmed cable check and the identifiers printed on the unit.
+
+```json
+{
+  "adapter_id": "0403:6001:EXAMPLE",
+  "manufacturer": "Example Lab",
+  "model": "EXAMPLE-785",
+  "product": "Example Raman",
+  "serial": "00007"
+}
+```
+
+`controller_label` comes from this local inventory record. A match cannot detect a swapped controller behind the same adapter. The electronic `controller_id` and `firmware_id` remain null until a verified readback exists. Emission and interlock state remain unknown. A label match grants no permissions.
+
+`laser_status()` reads USB descriptors without opening a serial port. Use `laser_status(adapter_id="…")` with a previously matched adapter ID to find its current port, even if the operating system renumbered it. A match identifies the USB adapter only. The controller identity, emission and interlock state remain unverified.
+
+For a first cable check, a trained operator must first shut the laser down locally. Start `identify_laser_controller(port="COM10")` with the actual candidate port. Keep the rest of the hub unchanged. After the operator disconnects only that USB data cable, pass the returned `check_id` to `identify_laser_controller`. Call it with the same ID again after reconnection. The check expires in five minutes. Only a unique matching adapter can return `cable_matched`. No device assignment is saved.
+
+**Simulation only.** Try `preview_laser_spectrum(controller_id="SIM-LCU-785", power_pct=25, integration_ms=50, averages=2)`. This example simulates 100 ms of exposure. For a positioned scan in `preview_cycle`, use a spectrum step like this one.
+
+```json
+{
+  "action": "spectrum", "target_xyz": [100, 100, 15],
+  "integration_ms": 50, "averages": 2, "excitation_nm": 785,
+  "laser": {"controller_id": "SIM-LCU-785", "power_pct": 25}
+}
+```
+
+Review the exact revision before `approve_revision`. Each simulated exposure is limited to one scan at its reviewed position. The journal records the simulated settings and final state with the synthetic spectrum. Use `read_spectrum` for the result.
+
+**Hardware mode blocks the entire request before reserving equipment if it includes laser control.** The [Avantes manual, §5.1](https://www.avantes.com/content/uploads/2022/02/021023-785nm-Integrated-Raman-Probe-Operation-Manual.pdf#page=10) covers USB control through the LCU graphical application. Physical integration still needs a verified controller interface, interlock feedback and an independent emission cutoff. `preview_spectrum` operates the detector only. `stop_spectrum` cannot switch off a physical laser.
+
+### Find the best measured Z for each Raman target
+
+`preview_raman_focus` rehearses a complete automatic sweep with one approval in **simulation**. Physical sweeps are blocked before reservation or movement. No manual laser operation or detector-only scan is substituted. The [IPS integrated probe page](https://ipslasers.com/integrated-raman-probe/) does not supply an LCU download. The HPU software offered for other IPS modules has no verified compatibility with this controller.
+
+For example, ask Codex to simulate two objects at different heights and show both focus curves. These inputs are synthetic test data. Always get individually verified absolute Z heights for each object and fresh XY and Z speeds for each run. The lens working distance is a separate quantity.
+
+```json
+{
+  "sweep": {
+    "targets": [
+      {"name": "Slide A", "target_xy": [100, 100], "verified_z_mm": [11, 10.5, 10, 9.5, 9]},
+      {"name": "Slide B", "target_xy": [120, 100], "verified_z_mm": [11.5, 11, 10.5, 10, 9.5]}
+    ],
+    "settings": {
+      "integration_ms": 50, "averages": 1, "excitation_nm": 785,
+      "laser": {"controller_id": "SIM-LCU-785", "power_pct": 25}
+    }
+  },
+  "speeds": {"xy_mm_s": 10, "z_mm_s": 10}
+}
+```
+
+1. Review the heights, probe offsets, printer route, exposure settings and return home. The planner visits only listed heights from highest to lowest within each target. Travel clearance moves have no acquisition.
+2. Call `approve_revision` once for that exact plan. The worker verifies each stationary pose and detector setting. It finishes each simulated exposure and confirms the off state before moving again. Interrupted acquisitions stop the sweep.
+3. Check `run_status` and call `read_raman_focus(run_id)` for the per-target graphs and quality flags. The worker returns home after the last acquisition. It never moves to a newly calculated height on its own.
+
+For a known sample feature, give the target a `band_cm1` interval. Otherwise the analysis selects a common peak from the median of the smoothed, noise-scaled spectra within 200–3000 cm⁻¹. To subtract a glass signal, include a separate blank target in the sweep and set `sweep.glass_reference` to its name. The blank must cover every sample Z. Unassigned peaks may originate from the substrate.
+
+The score compares the same local peak height above a linear baseline at every Z, divided by a robust noise estimate from second differences. The screening thresholds are heuristics. A recommendation needs at least three distinct heights, a signal-to-noise ratio of at least five at two heights, and an interior winner whose runner-up scored below 90% of the maximum. Saturation, uncertain positions and boundary maxima prevent a recommendation. Any reported Z is a measured point. The software does not extrapolate beyond the reviewed range.
+
+For earlier stationary scans at one unchanged location, `compare_raman_focus` accepts a target `name`, a list of `scans` containing `run_id`, `z_mm` and optionally `spectrum_id`, plus an optional `background_run_id`. The tool checks the saved files, detector settings and wavelength grid. A two-height comparison can identify the stronger signal but cannot establish an optimum. Archived data without recorded position and exposure feedback remain descriptive.
 
 ## Scientific and device boundaries
 
@@ -202,7 +383,7 @@ Run hardware commissioning on a distinct port to keep it separate from the defau
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
-node --test tests/test_connection_app.cjs tests/test_browser.cjs
+node --test tests/test_connection_app.cjs tests/test_browser.cjs tests/test_live_camera.cjs
 ```
 
 The Python suite covers durable recovery, plan revision checks, signed device previews, one-shot dosing, reference/footprint evidence, and MCP. It replays archived two-drop, three-drop, blank-slide, and reflection captures, plus synthetic drying trajectories. The MCP App test renders a simulated chat and checks the paired images. The compatibility test uses Playwright and Chromium with a temporary service and data directory. Install those dependencies to enable it. It exercises a closed tab, a separate MCP client, bilingual views, reports and equipment checks. The default test suite sends no commands to physical instruments.

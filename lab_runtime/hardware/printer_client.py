@@ -11,7 +11,9 @@ import sys
 from . import windows_ssh
 
 from .printer_policy import DEFAULT_Z_SPEED, SafetyError, number, check_execution_state, check_state, fixed_z_offset, mesh_active, plan, plan_absolute, plan_xy_start, same_position, travel_limits
-from .printer_watchdog import AUDITED_HOMING_SIGNATURE, homing_state, validate_request
+from .printer_watchdog import (
+    AUDITED_HOMING_SIGNATURE, check_mesh_request, path_digest, homing_state, prepare_path_request, validate_request,
+)
 
 
 class PrinterError(RuntimeError):
@@ -83,7 +85,9 @@ class MockPrinter:
             offset = fixed_z_offset(self.state)
             start, _ = check_state(self.state, stationary=True, z_offset=offset, allow_mesh_z_correction=True)
             mesh_active(self.state.get('bed_mesh'))
+            check_mesh_request(request, start, self.state['bed_mesh'])
             self.state['bed_mesh'] = {'profile_name': request.get('profile', ''),
+                                      'profiles': self.state['bed_mesh'].get('profiles', {}),
                                       'mesh_matrix': [[0.0]] if action == 'mesh-load' else [[]]}
             if action == 'mesh-clear':
                 self.state['gcode_move']['position'][2] = start[2]
@@ -91,7 +95,8 @@ class MockPrinter:
             return {'ok': True, 'simulated': True, 'bed_mesh': copy.deepcopy(self.state['bed_mesh'])}
         if 'expected_limits_mm' in request and request['expected_limits_mm'] != travel_limits(self.state):
             raise SafetyError('Firmware travel limits changed since preview; preview again')
-        prepared = (plan_absolute(self.state, request['target'], request['speed_mm_s'], clearance_path=request.get('clearance_path', False),
+        prepared = (prepare_path_request(self.state, request) if action == 'path' else
+                    plan_absolute(self.state, request['target'], request['speed_mm_s'], clearance_path=request.get('clearance_path', False),
                                   z_speed=request.get('z_speed_mm_s'))
                     if action in ('absolute-preview', 'absolute-move') else
                     plan_xy_start(self.state) if action in ('xy-start', 'xy-start-preview') else
@@ -160,7 +165,7 @@ class SSHPrinter:
                 except RuntimeError as error:
                     raise PrinterError(str(error)) from error
                 if not signed_in:
-                    raise PrinterLoginRequired('Select Sign in for motion on the lab dashboard and keep the printer sign-in window open.')
+                    raise PrinterLoginRequired('Use start_printer_sign_in and keep the printer sign-in window open.')
             else:
                 check = subprocess.run(self.arguments() + ['-O', 'check', destination],
                                        capture_output=True, timeout=5)
@@ -177,7 +182,7 @@ class SSHPrinter:
             wire_input = (json.dumps(self.source()) + '\n' + payload).encode('ascii')
             result = subprocess.run(self.arguments() + [destination, remote], input=wire_input,
                                     capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                                    timeout=315 if action in ('run', 'absolute-move', 'home', 'xy-start') else 10)
+                                    timeout=315 if action in ('run', 'absolute-move', 'path', 'home', 'xy-start') else 10)
             if result.returncode:
                 detail = result.stderr.decode('utf-8', errors='replace').strip()[:400]
                 if not detail and result.returncode == 255:
@@ -200,7 +205,10 @@ def checked(printer, request):
 
 def run_prepared(printer, steps, speed, prepared):
     """No movement retries. Attempt dedicated stop if the SSH outcome is lost."""
-    request = ({'action': 'absolute-move', 'target': prepared['target'],
+    request = ({'action': 'path', 'path': prepared['path'], 'expected_program_sha256': path_digest(prepared),
+                'speed_mm_s': prepared['speed_mm_s'], 'expected_start': prepared['start']}
+               if 'path' in prepared else
+               {'action': 'absolute-move', 'target': prepared['target'],
                 'speed_mm_s': prepared['speed_mm_s'], 'expected_start': prepared['start']}
                if prepared.get('absolute') else
                {'action': 'xy-start', 'expected_start': prepared['start']}

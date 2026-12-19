@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#101316">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-gBCX6Jo5MK4nRGpnOoSFOX+gmtU4OEPFC5UyvxdYogY='; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Photonics Live · Camera viewer</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101418'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%2368E4C0' stroke-width='5' stroke-dasharray='9 1.47'/%3E%3C/svg%3E">
+<style>/* Photonics Live – browser camera monitor */
+:root{color-scheme:dark;--bg:#0e1013;--surface:#181b1f;--edge:#2b3036;--muted:#9ba4af;--fg:#f2f5f7;--mint:#65e5be;--focus:#7eebcc;font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;letter-spacing:-.01em}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--fg)}
+body{min-height:100vh;min-height:100dvh;overflow-x:hidden}
+button,select,input{font:inherit;color:inherit;letter-spacing:inherit}
+button{display:inline-flex;align-items:center;justify-content:center;border:1px solid transparent;gap:8px;border-radius:9px;background:none;min-height:39px;cursor:pointer;font-size:14px;font-weight:540;padding:0 13px;white-space:nowrap;transition:background-color .13s,border-color .13s,color .13s;touch-action:manipulation}
+button:not(:disabled):hover{background:#292e34;color:white}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+button:disabled{cursor:default;color:#646c77}
+button svg,.under svg,.privacy svg{height:19px;width:19px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+.sprite{width:0;height:0;position:absolute}
+.pad{width:100%;max-width:2020px;margin:auto;padding-inline:clamp(20px,3.85vw,76px)}
+header{background:#121519;border-bottom:1px solid #262b31}
+.bar,.brand,.privacy,nav,.actions,.group,.feedHead,.controls,.under,#hint,.dlgHeader,.dlgActions{display:flex;align-items:center}
+.bar{height:76px;gap:19px}
+.brand{gap:12px;margin-right:auto}
+#iris{width:35px;height:35px}
+h1,h2,h3,p{margin:0}
+h1{font-weight:650;letter-spacing:-.043em;font-size:22px;line-height:1}
+h1 span{color:var(--mint);font-weight:480}
+.privacy{font-size:13px;gap:7px;color:#aeb9bf;padding-right:21px;border-right:1px solid #363b42;height:21px}
+.privacy svg{color:var(--mint);width:17px}
+.quiet{color:#b1bbc5}
+.icon{width:38px;height:38px;min-height:0;padding:0;flex-shrink:0}
+#helpBtn{margin-right:-10px;padding:0 10px;font-size:13px}
+.primary{background:var(--mint);color:#062a21;font-weight:650;min-height:43px;padding-inline:19px}
+.primary:not(:disabled):hover{background:#8bf0d1;color:#04201a}
+.primary:disabled{background:#2c4240;color:#a5bbb5}
+.primary.stop{background:#3e2328;color:#ffb1ad;border-color:#683b41}
+.primary.stop:hover{background:#613239;color:#fff}
+.secondary{background:#1c2025;border:1px solid #30363e;color:#dee5eb;min-height:43px}
+main{padding-block:clamp(25px,5.2vh,64px) 26px}
+nav{gap:14px;margin-bottom:22px}
+.group{background:#16191d;border:1px solid #292e34;gap:3px;padding:4px;border-radius:12px}
+.group button{font-size:13px;font-weight:530;min-height:34px;color:#a7b0bc;border-radius:8px}
+.group button[aria-pressed=true]{background:#30363c;box-shadow:inset 0 0 0 1px #3c434a,0 1px 3px #0004;color:#fff}
+.group svg{width:17px}
+.actions{gap:10px;margin-left:auto}
+#panels{display:grid;gap:clamp(14px,1.5vw,28px);grid-template-columns:repeat(2,minmax(0,1fr))}
+#panels.single{grid-template-columns:minmax(0,1fr)}
+#panels.swapped>.feed:first-child{order:2}
+.feed{min-width:0;overflow:hidden;border:1px solid #30353b;border-radius:16px;background:var(--surface);--tint:108,226,195;--accent:#78e4c5;display:flex;flex-direction:column;box-shadow:0 5px 16px #0002}
+.feed[data-camera="2"]{--tint:154,177,255;--accent:#a9bcff}
+.feedHead{gap:10px;padding:9px 18px 9px 12px;justify-content:space-between}
+.source{min-width:0;font-weight:575;padding:0 5px;min-height:36px;gap:10px}
+.source svg{width:15px;color:#909ba4}
+.sourceName{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.slot{display:grid;place-items:center;min-width:27px;height:24px;border-radius:6px;color:var(--accent);background:rgba(var(--tint),.1);font:600 12px/1 ui-monospace,Consolas,monospace;letter-spacing:.01em}
+.badge{display:flex;align-items:center;gap:7px;font-size:12px;color:#a5adb7;font-weight:480;white-space:nowrap}
+.badge i{display:block;height:6px;width:6px;border-radius:50%;background:currentColor}
+.feed[data-state="live"] .badge{color:var(--mint)}
+.feed[data-state="live"] .badge i{box-shadow:0 0 0 4px #65e5be12}
+.feed[data-state="loading"] .badge{color:#f3c880}
+.feed[data-state="error"] .badge,.feed[data-state="stalled"] .badge{color:#faa499}
+.feed[data-state="loading"] .badge i{animation:blink 1.2s ease-in-out infinite}
+@keyframes blink{50%{opacity:.22}}
+.screen{isolation:isolate;position:relative;aspect-ratio:16/9;min-height:220px;background:#06090c;overflow:hidden;display:grid;place-items:center;user-select:none;container-type:inline-size}
+.single .screen{height:clamp(270px,calc(100dvh - 365px),90vw);aspect-ratio:auto}
+.optics,.empty{position:absolute;inset:0;width:100%;height:100%}
+.optics{background:#07090c;touch-action:pan-y}
+video,canvas{width:100%;height:100%;object-fit:contain;display:block;filter:brightness(var(--light,1))}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;background:radial-gradient(ellipse 67% 100% at 50% 43%,rgba(var(--tint),.066),transparent 82%),#0b0f13}
+.empty:before{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(var(--tint),.039) 1px,transparent 1px),linear-gradient(rgba(var(--tint),.039) 1px,transparent 1px);background-size:36px 36px;background-position:center;mask-image:radial-gradient(ellipse at center,#000 25%,#0007 90%)}
+.empty>*{position:relative}
+.empty:after{content:"";position:absolute;inset:17px;opacity:.42;pointer-events:none;--corn:linear-gradient(rgba(var(--tint),.6) 0 0);background:var(--corn) left top/17px 1px,var(--corn) left top/1px 17px,var(--corn) right top/17px 1px,var(--corn) right top/1px 17px,var(--corn) right bottom/17px 1px,var(--corn) right bottom/1px 17px,var(--corn) left bottom/17px 1px,var(--corn) left bottom/1px 17px;background-repeat:no-repeat}
+.target{width:clamp(92px,23cqw,186px);aspect-ratio:1;display:grid;place-items:center;color:var(--accent);margin-top:-2%}
+.target svg{display:block;width:100%;height:100%;overflow:visible}
+.target .dial{transform-origin:80px 80px}
+.feed[data-state="loading"] .dial{animation:spin 6s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.emptyTitle{font-size:clamp(16px,3cqw,21px);font-weight:560;letter-spacing:-.025em;color:#e3e9ee;margin-top:clamp(6px,1.9cqw,16px)}
+.emptyNote{font-size:13px;color:#9ba5b0;text-align:center;max-width:82%;margin-top:4px}
+.emptyNote:empty{display:none}
+.retry{margin-top:12px;min-height:32px;font-size:13px}
+.feed[data-state="error"] .target{width:38px;color:#fcb09f}
+.feed[data-state="error"] .target svg{stroke:currentColor;stroke-width:1.5;fill:none}
+.brightness{position:absolute;bottom:12px;left:12px;background:#22272e;border:1px solid #414850;border-radius:11px;padding:14px;width:min(260px,92%);box-shadow:0 6px 24px #0005}
+.brightness label{display:flex;justify-content:space-between;font-size:13px}
+.brightness output{color:var(--mint);font-variant-numeric:tabular-nums}
+.brightness input{width:100%;margin:13px 0 0}
+.brightness button{padding:0;font-size:12px;min-height:22px}
+.controls{min-height:56px;gap:3px;padding:7px 11px;color:#cad3dc}
+.controls .icon{width:clamp(30px,2.7vw,40px);height:34px}
+.controls .light{font-size:13px;padding-inline:8px;min-height:33px}
+.readout{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto;padding-inline:5px}
+.controls svg{height:18px;width:18px}
+.controls [aria-expanded=true],.controls [aria-pressed=true]{background:rgba(var(--tint),.1);color:var(--accent)}
+.feed:fullscreen,.feed.expanded{display:flex;flex-direction:column;position:fixed;inset:0;width:100%;height:100%;height:100dvh;z-index:5;border-radius:0;border:0;max-width:none}
+.feed:fullscreen .screen,.feed.expanded .screen{flex:1;height:auto;min-height:0;aspect-ratio:auto}
+body:has(.expanded){overflow:hidden}
+.under{justify-content:space-between;gap:14px;margin-top:15px;color:var(--muted);font-size:13px}
+#hint{gap:8px}
+#hint svg{width:16px}
+dialog{border:1px solid #3a4148;border-radius:20px;width:min(448px,calc(100vw - 24px));max-height:calc(100dvh - 24px);padding:23px 25px 25px;background:#1b1f24;color:var(--fg);box-shadow:0 24px 120px #0009}
+dialog::backdrop{background:#050709a6;backdrop-filter:blur(5px)}
+.dlgHeader,.dlgActions{justify-content:space-between;gap:12px}
+.dlgHeader button{margin-right:-6px}
+.dlgActions{margin-top:21px}
+h2{font-size:21px;font-weight:610;letter-spacing:-.035em}
+h3{font-weight:600;font-size:14px;margin-top:20px}
+dialog p{font-size:13.5px;line-height:1.6;margin-top:5px;color:#acb7c1}
+dialog p+p{margin-top:14px}
+#picker label{display:block;margin:15px 0 6px;font-size:13px;color:#dfe6eb}
+input{accent-color:var(--mint)}
+select{width:100%;font-size:14px;background:#111419;border:1px solid #363d46;border-radius:8px;padding:10px 12px;min-height:42px;text-overflow:ellipsis}
+#rescan{padding:0 6px}
+#secondBtn{width:100%;margin-top:12px;font-size:13px;color:var(--mint)}
+#addSource{font-size:13px;color:var(--mint)}
+#labLink,#setupLink{font-size:13px;color:var(--mint);white-space:nowrap}
+#setupLink{display:inline-block;margin-top:13px}
+#hint span[role=alert]{color:#ffbd8c}
+.source:disabled{color:var(--fg)}
+.source:disabled svg{display:none}
+#deviceMessage.paired{color:var(--mint)}
+@media(max-width:540px){.under{flex-wrap:wrap}}
+.message{margin-top:16px;color:#f9ce95}
+.message:empty{display:none}
+@media(min-width:931px) and (min-height:960px){main{padding-top:clamp(50px,9vh,112px)}.screen{aspect-ratio:16/10}}
+@media(max-width:930px){
+ .pad{padding-inline:22px}main{padding-top:22px}#panels{gap:14px}.feedHead{padding-inline:9px 14px}.controls{gap:1px;padding-inline:8px}
+}
+@media(max-width:760px){
+ #panels{grid-template-columns:minmax(0,1fr)}
+ .bar{height:60px;gap:12px}.brand{gap:8px}h1{font-size:20px}#iris{width:30px;height:30px}.privacy{border:none;padding:0;gap:5px}#helpBtn span{display:none}
+ .pad{padding-inline:15px}main{padding-block:18px 20px}nav{gap:10px;flex-wrap:wrap;margin-bottom:16px}
+ .actions{order:-1;width:100%;gap:8px}.actions button{flex:auto}
+ .group{flex:1}.group button{flex:auto;padding-inline:8px;font-size:13px;min-height:33px}
+ .group svg{width:15px}.under{align-items:flex-start;margin:13px 0;gap:5px}#hint{font-size:12px;align-items:flex-start;padding-top:6px}
+ .feedHead{padding-block:6px}.feed{border-radius:13px}.controls{min-height:48px;padding:6px 9px;gap:4px}
+ .controls .icon{width:35px;height:36px}.screen{min-height:185px}.single .screen{height:clamp(255px,calc(100dvh - 350px),130vw)}
+ .empty:after{inset:12px}.emptyNote{font-size:12px}.emptyTitle{margin-top:4px}.target{width:clamp(76px,20cqw,135px)}
+ .emptyNote{line-height:1.35}
+}
+@media(max-width:410px){.pad{padding-inline:10px}.controls{gap:0;padding-inline:5px}.controls .icon{width:31px}.group button{padding-inline:6px}.privacy{font-size:12px}.group{gap:0}nav{gap:7px}#swapBtn{width:30px}.under{flex-wrap:wrap}.under button{margin-left:19px}.sourceName{font-size:13px}.primary{padding-inline:12px}dialog{padding:18px}.group button{font-size:12px}}
+@media(max-width:345px){.group svg,.privacy span{display:none}.controls .icon{width:28px}.controls .light{padding-inline:2px}.readout{font-size:10px}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+ <symbol id="play" viewBox="0 0 24 24"><path d="M6 4.7c0-.9 1-1.4 1.7-.9l12.2 7.3a1 1 0 0 1 0 1.8L7.7 20.2c-.7.5-1.7 0-1.7-.9z" fill="currentColor" stroke="none"/></symbol>
+ <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/></symbol>
+ <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+ <symbol id="swap" viewBox="0 0 24 24"><path d="M4 8h16l-4-4M20 16H4l4 4"/></symbol>
+ <symbol id="split" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M12 4v16"/></symbol>
+ <symbol id="full" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+ <symbol id="shrink" viewBox="0 0 24 24"><path d="M9 4v5H4m11-5v5h5m0 6h-5v5m-6 0v-5H4"/></symbol>
+ <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5M17.5 17.5 19 19m0-14-1.5 1.5m-11 11L5 19"/></symbol>
+ <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 3.8 5.5V12c0 4 3.5 7.5 8.2 10 4.7-2.5 8.2-6 8.2-10V5.5Z"/><path d="m8.5 12 2.3 2.3 4.8-5"/></symbol>
+ <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><path d="M9.2 9a2.8 2.8 0 1 1 4.4 2.4c-1.2.8-1.6 1-1.6 2.1m0 3v.1"/></symbol>
+ <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+ <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
+ <symbol id="retry" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6m10-4A8.4 8.4 0 0 0 4.5 8M4 14a8.4 8.4 0 0 0 15.5 2"/></symbol>
+ <symbol id="alert" viewBox="0 0 24 24"><path d="M12 8v5m0 3v.1M10 4 2 18a1.5 1.5 0 0 0 1.3 2.2h17.4A1.5 1.5 0 0 0 22 18L14 4a2.2 2.2 0 0 0-4 0Z"/></symbol>
+</svg>
+<header>
+ <div class="bar pad">
+  <div class="brand"><svg id="iris" viewBox="0 0 40 40" aria-hidden="true"></svg><h1>Photonics <span>Live</span></h1></div>
+  <div class="privacy"><svg><use href="#shield"/></svg><span>Local only</span></div>
+  <button class="quiet" id="helpBtn" title="Viewer help" aria-label="Viewer help"><svg><use href="#help"/></svg><span>Help</span></button>
+ </div>
+</header>
+<main class="pad">
+ <nav aria-label="Viewer controls">
+  <div class="group" role="group" aria-label="Layout">
+   <button data-layout="both" aria-pressed="true"><svg><use href="#split"/></svg>Split view</button>
+   <button data-layout="1" aria-pressed="false">Camera 1</button>
+   <button data-layout="2" aria-pressed="false">Camera 2</button>
+  </div>
+  <button id="swapBtn" title="Swap sides" aria-label="Swap sides" class="icon quiet"><svg><use href="#swap"/></svg></button>
+  <div class="actions">
+   <button id="settingsBtn" aria-label="Camera setup" class="secondary" title="Camera setup"><svg><use href="#sliders"/></svg><span>Setup</span></button>
+   <button id="startBtn" class="primary"><svg><use href="#play"/></svg><span>Start cameras</span></button>
+  </div>
+ </nav>
+ <section id="panels" aria-label="Camera feeds"></section>
+ <div class="under">
+  <div id="hint"><svg><use href="#shield"/></svg><span>Video stays in this browser. Stop cameras to release the devices.</span></div>
+  <a id="labLink" href="http://127.0.0.1:8876/live" hidden>Open lab pair</a>
+  <button class="secondary" id="addSource" hidden>Connect camera 2</button>
+ </div>
+</main>
+<template id="panel">
+ <article class="feed">
+  <div class="feedHead">
+   <button class="source" title="Choose camera source"><span class="slot"></span><span class="sourceName"></span><svg><use href="#down"/></svg></button>
+   <span class="badge" role="status"><i></i><span>Standby</span></span>
+  </div>
+  <div class="screen">
+   <div class="optics" hidden><video muted autoplay playsinline disablepictureinpicture></video><canvas hidden></canvas></div>
+   <div class="empty">
+    <div class="target" aria-hidden="true"></div>
+    <div class="emptyTitle"></div><div class="emptyNote"></div>
+    <button class="retry secondary" hidden><svg><use href="#retry"/></svg>Reconnect</button>
+   </div>
+   <div class="brightness" hidden><label>Display brightness <output></output></label><input type="range" min="0.5" max="2" step="0.05" value="1" aria-label="Display brightness"><button class="quiet resetLight">Reset</button></div>
+  </div>
+  <div class="controls">
+   <button class="light" disabled title="Display brightness" aria-expanded="false"><svg><use href="#sun"/></svg>Brightness</button>
+   <span class="readout"></span>
+   <button class="full icon" title="Full screen"><svg><use href="#full"/></svg></button>
+  </div>
+ </article>
+</template>
+<dialog id="setup" aria-labelledby="setupHeading">
+ <div class="dlgHeader"><h2 id="setupHeading">Camera setup</h2><button class="close icon quiet" aria-label="Close setup"><svg><use href="#close"/></svg></button></div>
+ <p class="desc">Allow video in the browser first. Choose both sources here, or select Off for an unused slot.</p>
+ <div id="picker">
+  <label for="source1">Camera 1</label><select id="source1"></select>
+  <label for="source2">Camera 2</label><select id="source2"></select>
+  <button id="secondBtn" type="button" class="secondary" hidden>Connect camera 2</button>
+  <label for="quality">Preferred resolution</label><select id="quality"><option value="auto">Auto · 720p for two cameras</option><option value="1080">Full HD · 1920 × 1080</option><option value="720">HD · 1280 × 720</option><option value="480">SD · 640 × 480</option></select>
+ </div>
+ <p class="message" id="deviceMessage" role="status"></p>
+ <a id="setupLink" href="http://127.0.0.1:8876/live" hidden>Only one visible? Open the lab pair</a>
+ <div class="dlgActions"><button class="quiet" id="rescan"><svg><use href="#retry"/></svg>Refresh</button><button class="primary" id="connectBtn">Start live view</button></div>
+</dialog>
+<dialog id="helpDialog" aria-labelledby="helpHeading">
+ <div class="dlgHeader"><h2 id="helpHeading">Using Photonics Live</h2><button class="close icon quiet" aria-label="Close help"><svg><use href="#close"/></svg></button></div>
+ <p>On the lab computer, View lab pair opens the two assigned devices together. Stop cameras releases them. Use Setup for other camera sources.</p>
+ <p>Click Start cameras. Allow video access, choose your cameras, then start the live view. The browser prompt may show one camera first. Allow it, then pick both sources here. For identical cameras choose 1 and 2. If only one appears, click Connect camera 2.</p>
+ <p>Choose Off for an unused slot. Double-click a view to focus it. Brightness affects only the display.</p>
+ <p>Stop cameras or close this tab to release the devices. If another app is using a camera, it may be unavailable.</p>
+</dialog>
+<noscript>Enable JavaScript in your browser to use this camera viewer.</noscript>
+<script>"use strict";
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+const panels = $("#panels"), setup = $("#setup"), help = $("#helpDialog");
+const startBtn = $("#startBtn"), connectBtn = $("#connectBtn");
+const inputs = [$("#source1"), $("#source2")], media = navigator.mediaDevices;
+const release = stream => stream?.getTracks().forEach(t => t.stop());
+const liveQualities = ["auto", "1080", "720", "480"];
+let mode = "idle", layout = "both", scan = 0, devices = [], quality = "auto", selected = ["",""];
+let hasLabels = false, selecting = false, fullscreenFallback = null;
+const temporary = new Map();
+const secondBtn = $("#secondBtn"), addSource = $("#addSource");
+function recommended(cams) {
+  // A matched external pair comes before a laptop webcam. Keep distinct camera IDs, even for identical labels.
+  const external = cams.filter(d => d.label && !/integrated|built.in|facetime|internal|virtual/i.test(d.label));
+  const pair = external.find(d => external.filter(x => x.label === d.label).length === 2);
+  if (pair) return external.filter(d => d.label === pair.label);
+  return external.length === 2 ? external : cams.slice(0,2);
+}
+function hold(stream) {
+  const track = stream.getVideoTracks()[0];
+  const id = track?.getSettings?.().deviceId;
+  if (!id || temporary.has(id)) { release(stream); return; }
+  temporary.set(id,stream);
+}
+function releaseTemporary() {
+  for (const stream of temporary.values()) release(stream);
+  temporary.clear();
+}
+
+function icon(button, name) { $("use", button).setAttribute("href", "#" + name); }
+function describe(button, title) {
+  button.title = title;
+  button.setAttribute("aria-label", title);
+}
+function labelButton(button, glyph, title) {
+  icon(button, glyph);
+  $("span", button).textContent = title;
+}
+function iris(size) {
+  const blades = Array.from({length: 7}, (_, i) =>
+    '<path transform="rotate(' + (i * 360/7) + ' 20 20)" fill="currentColor" opacity="' +
+    (0.66 + .32 * Math.sin((i+1) * .44)) + '" d="M11.9 3.3 A18.5 18.5 0 0 1 27.25 2.98 L33.65 16.42 L23.8 11.98 Z"/>').join("");
+  return '<svg viewBox="0 0 40 40" width="' + size + '" height="' + size + '">' + blades + '</svg>';
+}
+$("#iris").innerHTML = iris(40);
+$("#iris").style.color = "var(--mint)";
+function reticle() {
+  const ticks = Array.from({length: 96}, (_,i) =>
+    '<path transform="rotate(' + (i*3.75) + ' 80 80)" d="M80 7v' +
+    (i%12 === 0 ? 10 : i%4 === 0 ? 6 : 3) + '" opacity="' + (i%12 === 0 ? .85 : .4) + '"/>').join("");
+  return '<svg viewBox="0 0 160 160" fill="none" stroke="currentColor">' +
+    '<g class="dial">' + ticks + '<circle cx="80" cy="80" r="61" opacity=".20"/>' +
+    '<path d="M23 80a57 57 0 0 1 57-57M137 80a57 57 0 0 1-57 57" opacity=".46"/>' +
+    '<circle cx="80" cy="80" r="47" opacity=".20" stroke-dasharray="1.5 4.6"/></g>' +
+    '<circle cx="80" cy="80" r="36" stroke-opacity=".22" fill="currentColor" fill-opacity=".05"/>' +
+    '<g transform="translate(59 59)" stroke="none"><path d="M3 14V9a5 5 0 0 1 5-5h6M28 4h6a5 5 0 0 1 5 5v5M3 28v5a5 5 0 0 0 5 5h6m14 0h6a5 5 0 0 0 5-5v-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' +
+    '<circle cx="21" cy="21" r="10" stroke="currentColor" stroke-width="2"/><circle cx="21" cy="21" r="4.5" fill="currentColor"/></g></svg>';
+}
+
+function cameraError(error) {
+  const messages = {
+    NotAllowedError: "Camera access is blocked. Allow camera access in your browser or system settings, then try again.",
+    SecurityError: "Open the file in a desktop browser, or use HTTPS or localhost.",
+    NotFoundError: "Camera unavailable. Connect it and refresh the list in Setup.",
+    OverconstrainedError: "This source or resolution is unavailable. Choose Auto in Setup.",
+    NotReadableError: "The camera may be busy. Close other viewers or select a lower resolution.",
+    AbortError: "The camera disconnected while opening. Check the connection and retry.",
+    Mismatch: "The browser returned a different camera. Reselect this source in Setup.",
+    Timeout: "No frames arrived. Check the camera and browser permissions."
+  };
+  return messages[error?.name] || "Cannot open this camera. Check the connection and try Setup again.";
+}
+function cameraAPI() {
+  if (!window.isSecureContext || !media?.getUserMedia || !media?.enumerateDevices)
+    throw {name: "SecurityError"};
+}
+function labelOf(device) {
+  const name = device.label || "Video input";
+  const same = devices.filter(d => d.label === device.label);
+  return same.length > 1 ? (same.indexOf(device)+1) + " · " + name : name;
+}
+function sourceName(index) {
+  const camera = devices.find(d => d.deviceId === selected[index]);
+  if (camera) return labelOf(camera);
+  return selected[index] ? "Camera " + (index+1) : "Select source";
+}
+function selectLayout(value) {
+  layout = value;
+  for (const b of $$("[data-layout]")) b.setAttribute("aria-pressed", String(b.dataset.layout === value));
+  panels.classList.toggle("single", value !== "both");
+  $("#swapBtn").disabled = value !== "both";
+  for (const feed of feeds) {
+    feed.card.hidden = value !== "both" && value !== String(feed.number);
+    feed.lastAt = performance.now();
+    feed.fpsAt = feed.lastAt;
+    feed.counter = undefined;
+  }
+}
+function syncActions() {
+  const active = mode !== "idle";
+  startBtn.classList.toggle("stop", active);
+  addSource.hidden = mode !== "camera" || selected.every(Boolean);
+  $("#settingsBtn").disabled = mode === "pair";
+  $("#labLink").hidden = active || location.protocol !== "file:";
+  hint.removeAttribute("role");
+  hint.textContent = mode === "pair" ? "Lab cameras 1 and 2 · Local video only. Stop cameras before taking stills." :
+    pairAccess && !active ? "View lab pair uses the two assigned cameras together. Choose Setup for other sources." : defaultHint;
+  addSource.textContent = selected[0] ? "Connect camera 2" : "Connect camera 1";
+  labelButton(startBtn, active ? "stop" : "play",
+    active ? "Stop cameras" : pairAccess ? "View lab pair" : "Start cameras");
+  for (const feed of feeds) {
+    const name = mode === "pair" || (pairAccess && !active) ? "Lab camera " + feed.number :
+      mode === "camera" && !selected[feed.index] ? "Off" : sourceName(feed.index);
+    feed.find(".source").disabled = mode === "pair";
+    feed.find(".sourceName").textContent = name;
+    describe(feed.find(".source"), "Camera " + feed.number + " · " + name + " · Choose source");
+  }
+}
+
+class Feed {
+  constructor(index) {
+    this.index = index;
+    this.number = index + 1;
+    this.serial = 0;
+    this.stream = null;
+    this.track = null;
+    this.callback = null;
+    this.timer = null;
+    this.card = $("#panel").content.firstElementChild.cloneNode(true);
+    this.card.dataset.camera = String(this.number);
+    this.card.setAttribute("aria-label", "Camera " + this.number);
+    this.find = s => $(s,this.card);
+    this.video = this.find("video");
+    this.optics = this.find(".optics");
+    this.screen = this.find(".screen");
+    this.lightPanel = this.find(".brightness");
+    this.find(".slot").textContent = "0" + this.number;
+    panels.append(this.card);
+    for (const b of $$("button[title]", this.card)) describe(b,b.title);
+    this.find(".source").onclick = () => showSetup(false, index);
+    this.find(".retry").onclick = () => this.open();
+    this.find(".light").onclick = () => this.lighting(this.lightPanel.hidden);
+    this.find("input").oninput = () => this.adjustLight(Number(this.find("input").value));
+    this.find(".resetLight").onclick = () => this.adjustLight(1);
+    this.find(".full").onclick = () => this.fullscreen();
+    this.screen.ondblclick = e => {
+      if (e.target.closest("button, .brightness")) return;
+      if (this.full()) this.fullscreen();
+      else selectLayout(layout === "both" ? String(this.number) : "both");
+    };
+    this.stop();
+  }
+  full() { return this.card === (document.fullscreenElement || fullscreenFallback); }
+  async fullscreen() {
+    if (this.full()) {
+      if (document.fullscreenElement) await document.exitFullscreen().catch(()=>{});
+      else exitExpanded();
+    } else {
+      try { await this.card.requestFullscreen(); }
+      catch {
+        this.card.classList.add("expanded");
+        fullscreenFallback = this.card;
+        refreshFull();
+      }
+    }
+  }
+  lighting(show) {
+    this.lightPanel.hidden = !show;
+    this.find(".light").setAttribute("aria-expanded", String(show));
+    if (show) this.find("input").focus();
+  }
+  adjustLight(value) {
+    this.optics.style.setProperty("--light", String(value));
+    this.find("input").value = value;
+    this.find("output").textContent = Math.round(value*100) + "%";
+  }
+  state(value, label, title = "", note = "") {
+    this.card.dataset.state = value;
+    this.find(".badge span").textContent = label;
+    this.visible = ["live","stalled"].includes(value);
+    const blank = !this.visible;
+    this.optics.hidden = blank;
+    this.find(".empty").hidden = !blank;
+    if (blank) this.find(".readout").textContent = "";
+    this.find(".retry").hidden = value !== "error";
+    this.find(".emptyTitle").textContent = title;
+    this.find(".emptyNote").textContent = note;
+    if (blank) this.find(".target").innerHTML = value === "error" ?
+      '<svg viewBox="0 0 24 24"><use href="#alert"/></svg>' : reticle();
+    this.find(".light").disabled = blank;
+    if (blank) this.lighting(false);
+  }
+  stop() {
+    this.serial++;
+    clearTimeout(this.timer);
+    if (this.callback != null) this.video.cancelVideoFrameCallback?.(this.callback);
+    this.callback = null;
+    if (this.track) this.track.onended = this.track.onmute = this.track.onunmute = null;
+    release(this.stream);
+    this.stream = this.track = null;
+    this.video.srcObject = null;
+    const canvas = this.find("canvas");
+    canvas.hidden = true;
+    canvas.width = canvas.height = 0;
+    this.video.hidden = true;
+    this.lastCount = this.counter = undefined;
+    this.lastAt = this.fpsAt = performance.now();
+    this.adjustLight(1);
+    this.state("idle","Standby","Camera " + this.number);
+  }
+  fail(error) {
+    this.stop();
+    this.state("error", "Offline", "Camera " + this.number + " unavailable", cameraError(error));
+  }
+  report(fps) {
+    const detail = this.card.dataset.state === "stalled" ? "Waiting for frames" :
+      (Number.isFinite(fps) ? Math.round(fps) + " fps" : "");
+    this.find(".readout").textContent = this.width + " × " + this.height + (detail ? "   ·   " + detail : "");
+  }
+  async open(held = null) {
+    this.stop();
+    const id = selected[this.index];
+    if (!id) { this.state("off","Off","Camera " + this.number,"Choose a source in Setup."); return; }
+    const token = this.serial;
+    this.state("loading","Opening","Connecting…");
+    this.timer = setTimeout(() => {
+      if (token === this.serial && !this.visible) this.fail({name:"Timeout"});
+    }, 20000);
+    try {
+      cameraAPI();
+      const sizes = quality === "auto" ? (selected.every(Boolean) ? [720,480] : [1080,720]) : [Number(quality)];
+      for (let attempt=0; attempt<sizes.length; attempt++) {
+        const height = sizes[attempt];
+        const width = height === 480 ? 640 : Math.round(height*16/9);
+        let stream;
+        try {
+          const size = {width:{ideal:width},height:{ideal:height},frameRate:{ideal:30}};
+          if (held?.active) {
+            stream = held;
+            this.stream = held;
+            const track = held.getVideoTracks()[0];
+            if (track.applyConstraints) await track.applyConstraints(size).catch(()=>{});
+          } else {
+            stream = await media.getUserMedia({audio:false,video:{deviceId:{exact:id},...size}});
+          }
+        } catch (err) {
+          if (token !== this.serial) return;
+          if (attempt+1 < sizes.length && ["NotReadableError","OverconstrainedError"].includes(err.name)) continue;
+          throw err;
+        }
+        if (token !== this.serial) { release(stream); return; }
+        this.stream = stream;
+        this.track = stream.getVideoTracks()[0];
+        if (!this.track || this.track.readyState === "ended") throw {name:"NotFoundError"};
+        const actual = this.track.getSettings?.().deviceId;
+        if (actual && actual !== id) throw {name:"Mismatch"};
+        break;
+      }
+      this.track.onended = () => { if (token === this.serial) this.fail({name:"AbortError"}); };
+      this.track.onmute = () => {
+        if (token === this.serial && this.visible) this.stall();
+      };
+      this.video.muted = true;
+      this.video.hidden = false;
+      this.video.srcObject = this.stream;
+      await this.video.play();
+      if (token !== this.serial) return;
+      this.arrived(performance.now(),0);
+      const onFrame = (now, info) => {
+        if (token !== this.serial) return;
+        this.arrived(now,info.presentedFrames);
+        this.callback = this.video.requestVideoFrameCallback(onFrame);
+      };
+      if (this.video.requestVideoFrameCallback) this.callback = this.video.requestVideoFrameCallback(onFrame);
+    } catch (error) { if (token === this.serial) this.fail(error); }
+  }
+  arrived(now, count) {
+    if (this.track?.muted || this.video.readyState < 2 || !this.video.videoWidth) return;
+    this.presented(now,count,this.video.videoWidth,this.video.videoHeight);
+  }
+  presented(now,count,width,height) {
+    this.lastAt = now;
+    this.width = width;
+    this.height = height;
+    if (this.card.dataset.state !== "live") {
+      clearTimeout(this.timer);
+      this.state("live","Live");
+      this.fpsAt = now;
+      this.counter = count;
+      this.report();
+    }
+    if (now - this.fpsAt >= 960) {
+      const fps = count >= this.counter ? (count-this.counter)*1000/(now-this.fpsAt) : undefined;
+      this.report(fps);
+      this.fpsAt = now;
+      this.counter = count;
+    }
+  }
+  stall() {
+    this.state("stalled","Signal lost");
+    this.report();
+  }
+  check() {
+    if (this.card.hidden || document.hidden) return;
+    if (mode === "pair") {
+      if (this.card.dataset.state === "live" && performance.now()-this.lastAt > 2200) this.stall();
+      return;
+    }
+    if (!this.track) return;
+    if (this.track.readyState === "ended") { this.fail({name:"AbortError"}); return; }
+    const now = performance.now();
+    if (!this.video.requestVideoFrameCallback && !this.track.muted) {
+      const count = this.video.getVideoPlaybackQuality?.().totalVideoFrames ?? this.video.webkitDecodedFrameCount;
+      const value = count ?? this.video.currentTime;
+      if (value !== this.lastCount) {
+        this.arrived(now,count);
+        this.lastCount = value;
+      }
+    }
+    if (this.card.dataset.state === "live" && now-this.lastAt > 2200) this.stall();
+  }
+}
+
+const feeds = [new Feed(0),new Feed(1)];
+// The lab link provides a paired stream only after a click. Standalone files use the browser picker.
+let pairRequest = null;
+const pairAccess = document.body.dataset.pair;
+const hint = $("#hint span"), defaultHint = hint.textContent;
+function streamReader(reader) {
+  let chunk = new Uint8Array(0);
+  return async function take(count) {
+    const output = new Uint8Array(count);
+    let offset = 0;
+    while (offset < count) {
+      if (!chunk.length) {
+        const part = await reader.read();
+        if (part.done) throw new Error("closed");
+        chunk = part.value;
+      }
+      const size = Math.min(chunk.length,count-offset);
+      output.set(chunk.subarray(0,size),offset);
+      offset += size;
+      chunk = chunk.subarray(size);
+    }
+    return output;
+  };
+}
+async function startPair() {
+  stopAll();
+  const request = new AbortController();
+  pairRequest = request;
+  mode = "pair";
+  syncActions();
+  for (const f of feeds) f.state("loading","Opening","Connecting camera " + f.number + "…");
+  let count = 0, failure = "";
+  try {
+    const response = await fetch("/live/pair",{
+      method:"POST", headers:{"X-Photonics-Pair":pairAccess}, signal:request.signal, cache:"no-store", mode:"same-origin"
+    });
+    if (!response.ok) {
+      failure = response.status === 409 ? (await response.json()).detail : "Refresh the lab viewer, then try again.";
+      return;
+    }
+    const take = streamReader(response.body.getReader());
+    while (pairRequest === request) {
+      const pair = [];
+      for (let i = 0; i < 2; i++) {
+        const size = new DataView((await take(4)).buffer).getUint32(0,true);
+        if (size < 4 || size > 20*1024*1024) throw new Error("invalid frame");
+        pair.push(new Blob([await take(size)],{type:"image/jpeg"}));
+      }
+      const frames = await Promise.all(pair.map(blob => createImageBitmap(blob)));
+      try {
+        if (pairRequest !== request) return;
+        const now = performance.now();
+        count++;
+        for (const f of feeds) {
+          const frame = frames[f.index], canvas = f.find("canvas");
+          if (canvas.width !== frame.width || canvas.height !== frame.height) {
+            canvas.width = frame.width;
+            canvas.height = frame.height;
+          }
+          canvas.getContext("2d",{alpha:false}).drawImage(frame,0,0);
+          canvas.hidden = false;
+          f.presented(now,count,frame.width,frame.height);
+        }
+      } finally { for (const frame of frames) frame.close(); }
+    }
+  } catch {
+    failure = count ? "Lab stream ended. Click View lab pair to reconnect." :
+      "Could not start both lab cameras. Close other camera viewers, check the two USB connections, then try again.";
+  } finally {
+    if (pairRequest === request) {
+      stopAll();
+      if (failure) {
+        hint.textContent = failure;
+        hint.setAttribute("role","alert");
+      }
+    }
+  }
+}
+
+const picker = $("#picker"), deviceMessage = $("#deviceMessage");
+const rescan = $("#rescan");
+let focusedInput = null;
+
+function refreshFull() {
+  for (const feed of feeds) {
+    const b = feed.find(".full");
+    icon(b,feed.full() ? "shrink" : "full");
+    describe(b,feed.full() ? "Exit full screen" : "Full screen");
+  }
+}
+function exitExpanded() {
+  fullscreenFallback?.classList.remove("expanded");
+  fullscreenFallback = null;
+  refreshFull();
+}
+function endScan() {
+  scan++;
+  releaseTemporary();
+  secondBtn.disabled = false;
+  for (const input of inputs) input.disabled = false;
+  selecting = false;
+}
+function closeSetup() {
+  endScan();
+  if (setup.open) setup.close();
+}
+function validatePicker() {
+  if (!hasLabels) return;
+  const [a,b] = inputs.map(input => input.value);
+  const warning = !a && !b ? "Choose at least one camera." :
+    a && a === b ? "Choose different cameras or turn one slot off." : "";
+  const paired = !!(a && b && a !== b);
+  $("#setupLink").hidden = paired || location.protocol !== "file:";
+  secondBtn.hidden = paired || !a && !b;
+  secondBtn.textContent = a ? "Connect camera 2" : "Connect camera 1";
+  deviceMessage.classList.toggle("paired",paired);
+  deviceMessage.textContent = warning || (devices.length === 1 ?
+    "One source visible. Choose Connect camera 2 to request another." :
+    paired ? "Two different cameras selected." : "One camera selected.");
+  connectBtn.disabled = !!warning;
+}
+async function videoInputs() {
+  const video = (await media.enumerateDevices()).filter(d => d.kind === "videoinput" && d.deviceId);
+  return video.filter((d,i) => video.findIndex(other => other.deviceId === d.deviceId) === i);
+}
+function populate(list, prior, fillMissing = false) {
+  if (!list.length) throw {name:"NotFoundError"};
+  devices = list;
+  const preferred = recommended(devices);
+  const wanted = prior.some(Boolean) ? [...prior] : preferred.map(d=>d.deviceId);
+  if (fillMissing) {
+    const slot = wanted[0] ? 1 : 0;
+    wanted[slot] = [...preferred,...devices].find(d => !wanted.includes(d.deviceId))?.deviceId || "";
+  }
+  for (const [i,input] of inputs.entries()) {
+    input.replaceChildren(new Option("Off",""));
+    for (const device of devices) input.add(new Option(labelOf(device),device.deviceId));
+    input.value = devices.some(d => d.deviceId === wanted[i]) ? wanted[i] : "";
+  }
+  hasLabels = true;
+  picker.hidden = false;
+  connectBtn.textContent = "Start live view";
+  syncActions();
+  validatePicker();
+}
+async function listDevices(allow) {
+  const prior = hasLabels && !picker.hidden ? inputs.map(input => input.value) : selected;
+  endScan();
+  const ticket = scan;
+  selecting = true;
+  hasLabels = false;
+  picker.hidden = true;
+  rescan.disabled = true;
+  connectBtn.disabled = true;
+  connectBtn.textContent = "Allow camera access";
+  deviceMessage.classList.remove("paired");
+  deviceMessage.textContent = "Looking for cameras…";
+  try {
+    cameraAPI();
+    let result = await videoInputs();
+    if (ticket !== scan) return;
+    if (!result.some(d => d.label)) {
+      if (!allow) {
+        deviceMessage.textContent = "Allow video access to list cameras. Your browser may open the default camera.";
+        return;
+      }
+      deviceMessage.textContent = "Allow the first camera in your browser. Choose the pair here afterwards.";
+      const probe = await media.getUserMedia({video:{width:{ideal:1280},height:{ideal:720}},audio:false});
+      if (ticket !== scan) { release(probe); return; }
+      hold(probe);
+      result = await videoInputs();
+      if (ticket !== scan) return;
+    }
+    populate(result, prior, focusedInput != null && !prior[focusedInput] && prior.some(Boolean));
+    // Keep temporary grants only for selected devices. Never keep an unselected webcam active.
+    for (const [id,stream] of temporary) {
+      if (!inputs.some(input => input.value === id)) { release(stream); temporary.delete(id); }
+    }
+    if (focusedInput != null) inputs[focusedInput].focus();
+  } catch (err) {
+    if (ticket === scan) {
+      releaseTemporary();
+      deviceMessage.textContent = cameraError(err);
+      connectBtn.textContent = "Try again";
+    }
+  } finally {
+    if (ticket === scan) {
+      selecting = false;
+      rescan.disabled = false;
+      if (!hasLabels) connectBtn.disabled = false;
+    }
+  }
+}
+async function requestSecond() {
+  if (selecting || !setup.open) return;
+  const prior = inputs.map(input => input.value);
+  const first = prior[0] || prior[1];
+  if (!first || prior.every(Boolean)) return;
+  const ticket = ++scan;
+  selecting = true;
+  secondBtn.disabled = rescan.disabled = connectBtn.disabled = true;
+  for (const input of inputs) input.disabled = true;
+  deviceMessage.textContent = "Allow the other camera if your browser asks.";
+  try {
+    const candidate = [...recommended(devices),...devices].find(d => d.deviceId !== first);
+    const video = {width:{ideal:1280},height:{ideal:720}};
+    if (candidate) video.deviceId = {exact:candidate.deviceId};
+    const stream = await media.getUserMedia({video,audio:false});
+    if (ticket !== scan) { release(stream); return; }
+    const track = stream.getVideoTracks()[0], id = track?.getSettings?.().deviceId;
+    if (id && id !== first) hold(stream);
+    else release(stream);
+    const refreshed = await videoInputs();
+    if (ticket !== scan) return;
+    const list = [...devices];
+    for (const d of refreshed) if (!list.some(x=>x.deviceId===d.deviceId)) list.push(d);
+    if (id && id !== first && !list.some(x=>x.deviceId===id)) list.push({deviceId:id,label:track.label});
+    if (id && id !== first) prior[prior[0] ? 1 : 0] = id;
+    populate(list, prior, !prior.every(Boolean));
+    if (!inputs.every(input=>input.value)) {
+      deviceMessage.textContent = "The browser still offers one camera. Allow camera access for this page in site settings, then refresh. You can also use the local viewer link from chat.";
+    }
+  } catch (error) {
+    if (ticket === scan) deviceMessage.textContent = cameraError(error);
+  } finally {
+    if (ticket === scan) {
+      selecting = false;
+      secondBtn.disabled = rescan.disabled = connectBtn.disabled = false;
+      for (const input of inputs) input.disabled = false;
+    }
+  }
+}
+async function showSetup(allow, index = null) {
+  if (setup.open) return;
+  if (document.fullscreenElement) await document.exitFullscreen().catch(()=>{});
+  exitExpanded();
+  focusedInput = index;
+  $("#quality").value = quality;
+  hasLabels = false;
+  picker.hidden = true;
+  setup.showModal();
+  listDevices(allow);
+}
+function applyChoices() {
+  if (selecting) return;
+  if (!hasLabels) { listDevices(true); return; }
+  validatePicker();
+  if (connectBtn.disabled) return;
+  selected = inputs.map(input => input.value);
+  const changedQuality = quality !== $("#quality").value;
+  quality = $("#quality").value;
+  startReal(changedQuality);
+}
+function stopAll() {
+  pairRequest?.abort();
+  pairRequest = null;
+  closeSetup();
+  if (document.fullscreenElement) document.exitFullscreen().catch(()=>{});
+  exitExpanded();
+  mode = "idle";
+  for (const feed of feeds) feed.stop();
+  selectLayout("both");
+  syncActions();
+}
+function startReal(changedQuality = false) {
+  const held = selected.map(id => {
+    const stream = temporary.get(id);
+    temporary.delete(id);
+    return stream;
+  });
+  closeSetup();
+  mode = "camera";
+  selectLayout(selected.every(Boolean) ? "both" : selected[0] ? "1" : "2");
+  syncActions();
+  const keep = feeds.map(f => !changedQuality && f.stream?.active && f.track?.getSettings?.().deviceId === selected[f.index]);
+  for (const f of feeds) if (!keep[f.index]) f.stop();
+  for (const f of feeds) {
+    if (keep[f.index]) release(held[f.index]);
+    else f.open(held[f.index]);
+  }
+}
+addSource.onclick = () => showSetup(true,selected[0]?1:0);
+secondBtn.onclick = requestSecond;
+for (const b of $$("[data-layout]")) b.onclick = () => selectLayout(b.dataset.layout);
+$("#swapBtn").onclick = e => e.currentTarget.setAttribute("aria-pressed",String(panels.classList.toggle("swapped")));
+$("#settingsBtn").onclick = () => showSetup(false);
+$("#helpBtn").onclick = () => help.showModal();
+$(".close",help).onclick = () => help.close();
+$(".close",setup).onclick = closeSetup;
+setup.oncancel = endScan;
+for (const input of inputs) input.onchange = validatePicker;
+connectBtn.onclick = applyChoices;
+rescan.onclick = () => listDevices(true);
+startBtn.onclick = () => {
+  if (mode !== "idle") stopAll();
+  else if (pairAccess) startPair();
+  else if (selected.some(Boolean)) startReal();
+  else showSetup(true);
+};
+media?.addEventListener?.("devicechange", () => {
+  if (setup.open && !selecting && !hasLabels) deviceMessage.textContent = "The device list changed. Refresh to see available cameras.";
+});
+document.addEventListener("fullscreenchange",refreshFull);
+document.addEventListener("keydown",e => {
+  if (setup.open || help.open || e.altKey || e.metaKey || e.ctrlKey || e.repeat) return;
+  if (e.key === "Escape") {
+    if (fullscreenFallback) exitExpanded();
+    else for (const feed of feeds) feed.lighting(false);
+    return;
+  }
+  if (e.target.closest("input,select,textarea")) return;
+  const expanded = feeds.find(f => f.full());
+  if (!expanded && ["0","1","2"].includes(e.key)) selectLayout(e.key === "0" ? "both" : e.key);
+
+});
+document.addEventListener("pointerdown",e => {
+  for (const feed of feeds) {
+    if (!feed.lightPanel.hidden && !feed.lightPanel.contains(e.target) && !feed.find(".light").contains(e.target))
+      feed.lighting(false);
+  }
+});
+document.addEventListener("visibilitychange",() => {
+  if (!document.hidden) for (const feed of feeds) feed.lastAt = performance.now();
+});
+window.addEventListener("pagehide",stopAll);
+setInterval(() => { for (const feed of feeds) feed.check(); },500);
+syncActions();
+selectLayout("both");
+</script>
+</body>
+</html>

@@ -1,0 +1,122 @@
+{
+  "pump_sites": [
+    {
+      "target_xy": [
+        0,
+        0
+      ],
+      "pump_working_z_mm": {
+        "1": 5,
+        "4": 5
+      }
+    },
+    {
+      "target_xy": [
+        20,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        25,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        30,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        35,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        40,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        45,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        50,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        55,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        60,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        65,
+        20
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        84.3,
+        58.5
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    },
+    {
+      "target_xy": [
+        134.8,
+        58.9
+      ],
+      "pump_working_z_mm": {
+        "1": 5
+      }
+    }
+  ]
+}

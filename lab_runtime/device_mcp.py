@@ -6,9 +6,10 @@ from typing import Literal
 
 from fastmcp import Client, FastMCP
 
-from .cycle import OutletTarget
+from .cycle import OutletTarget, XY
 from .devices import Devices
-from .manual_motion import ToolTarget
+from .hardware.laser import PortName
+from .manual_motion import ToolName, ToolTarget
 
 
 def device_server(owner):
@@ -21,9 +22,29 @@ def device_server(owner):
         return await asyncio.to_thread(owner.call, "status", {"refresh": refresh, "include": include})
 
     @server.tool
-    async def inventory() -> dict:
+    async def standalone_status() -> dict:
+        """Check the configured port and controller ownership without opening the port."""
+        return await asyncio.to_thread(owner.call, "standalone_status", {})
+
+    @server.tool
+    async def inventory(device: Literal["pump", "cameras", "raman"] | None = None) -> dict:
         """Enumerate local candidates without sending commands to unassigned devices."""
-        return await asyncio.to_thread(owner.call, "inventory", {})
+        return await asyncio.to_thread(owner.call, "inventory", {"device": device} if device else {})
+
+    @server.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
+    async def read_laser_controller_id(port: PortName | None = None) -> dict:
+        """Read the selected USB adapter's identity and matched local label without opening a serial port."""
+        return await asyncio.to_thread(owner.call, "read_laser_controller_id", {"port": port})
+
+    @server.tool
+    async def laser_status(adapter_id: str | None = None) -> dict:
+        """Read USB descriptors and report whether a verified controller is available."""
+        return await asyncio.to_thread(owner.call, "laser_status", {"adapter_id": adapter_id})
+
+    @server.tool
+    async def identify_laser_controller(port: str | None = None, check_id: str | None = None) -> dict:
+        """Compare passive USB inventories without opening a connection."""
+        return await asyncio.to_thread(owner.call, "identify_laser_controller", {"port": port, "check_id": check_id})
 
     @server.tool
     async def outlet_position(args: OutletTarget) -> dict:
@@ -39,6 +60,16 @@ def device_server(owner):
     async def resolve_tool_coordinates(args: ToolTarget) -> dict:
         """Convert a tool's bed XY into printer coordinates using its current calibration."""
         return await asyncio.to_thread(owner.call, "resolve_tool_coordinates", args.model_dump())
+
+    @server.tool
+    async def tool_positions(tools: list[ToolName], targets_xy: list[XY]) -> dict:
+        """Resolve XY, offsets and known site heights together without connecting hardware."""
+        return await asyncio.to_thread(owner.call, "tool_positions", {"tools": tools, "targets_xy": targets_xy})
+
+    @server.tool
+    async def calibration_summary() -> dict:
+        """Read offsets, pump limits and verified heights without opening devices."""
+        return await asyncio.to_thread(owner.call, "calibration_summary", {})
 
     @server.tool
     async def preview(args: dict) -> dict:
@@ -97,11 +128,14 @@ def device_server(owner):
         return await asyncio.to_thread(owner.call, "capture", args)
 
     @server.tool
-    async def capture_raw_pair(run_id: str, exposure_stops: int | None = None) -> dict:
+    async def capture_raw_pair(run_id: str, exposure_stops: int | None = None,
+                               exposure_log2_s: int | None = None) -> dict:
         """Acquire two fresh lab camera images at the current position."""
         args = {"run_id": run_id}
         if exposure_stops is not None:
             args["exposure_stops"] = exposure_stops
+        if exposure_log2_s is not None:
+            args["exposure_log2_s"] = exposure_log2_s
         return await asyncio.to_thread(owner.call, "capture_raw_pair", args)
 
     @server.tool

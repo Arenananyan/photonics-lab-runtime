@@ -1,15 +1,15 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "photonics-lab",
-  "version": "0.7.0",
-  "description": "Check instruments, view camera photos, preview and approve printer and pump sequences, and read AvaSpec spectra and AvaSoft 8 recordings in Codex chat.",
+  "version": "0.10.0",
+  "description": "Watch live cameras, position tools, preview four-pump experiments, and analyze detector and AvaSoft spectra with one review per physical run.",
   "author": { "name": "PhotonicsAI" },
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Photonics Lab",
         "shortDescription": "Control the lab in chat",
-        "defaultPrompt": "Help me plan an experiment on the local PhotonicsAI lab."
+        "defaultPrompt": "Show me what’s connected to my lab."
       }
     }
   }

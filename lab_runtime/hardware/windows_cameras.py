@@ -60,14 +60,25 @@ def assigned_pair_present(cameras, ids):
     return all(identity.casefold() in available for identity in ids)
 
 
-def _camera_command(ids, arguments):
+def _camera_argv(ids, arguments):
     if not assigned_pair_present(list_cameras(), ids):
         raise ValueError("Select the two connected external A4tech PnP IDs in LAB_CAMERA_1 and LAB_CAMERA_2.")
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     helper = Path(__file__).with_name("windows_capture_pair.ps1")
+    return [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(helper), "-FirstId", ids[0], "-SecondId", ids[1], *arguments]
+
+
+def open_live_pair(ids):
+    """Read only the configured external pair. stdout is binary video, never a journal artifact."""
+    return subprocess.Popen(_camera_argv(ids, ["-Operation", "Live"]),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _camera_command(ids, arguments):
     result = subprocess.run(
-        [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-File", str(helper), "-FirstId", ids[0], "-SecondId", ids[1], *arguments],
+        _camera_argv(ids, arguments),
         capture_output=True, timeout=90, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:

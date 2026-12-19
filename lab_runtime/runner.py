@@ -11,9 +11,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from .cycle import CycleSpeeds, SpectrumSettings, droplet_recipe, normalized_droplet_settings, normalized_steps
+from . import printer_only, raman_focus, raman_sop
 from .hardware.pump import pulse_duration_ms
+from .hardware.laser import Laser
 from .manual_motion import parse_manual_motion, parse_pump_target, parse_raman_target
 from .locking import open_lock
+from .live_camera import LivePair, needs_cameras
 from .manual_pump import pump_command
 from .science import compact, science_graph
 from .store import Store
@@ -21,7 +24,7 @@ from .tracking import assess_observation
 
 TERMINAL = {"completed", "stopped"}
 PHYSICAL = {"acquire_spectrum", "cycle_move", "approach", "dispense", "return", "retarget", "inspection_return", "manual_move"}
-CYCLE_PROTOCOLS = {"four_pump_cycle", "custom_cycle"}
+CYCLE_PROTOCOLS = {"four_pump_cycle", "custom_cycle", "raman_focus"}
 SCENARIOS = {"drying", "fast", "stable", "glare", "offset"}
 CAPS = [
     "paired camera capture",
@@ -114,11 +117,15 @@ class Runner:
                 ) from None
             self.file_locks.append(handle)
         self.store = Store(self.root / "journal.sqlite3")
+        owner = getattr(devices, "owner", None)
+        if isinstance(getattr(owner, "laser", None), Laser):
+            owner.laser_ticket_valid = self._laser_ticket_valid
         self.provider, self.graph, self.clock = provider, science_graph(provider), clock
         self.step_lock = threading.Lock()
         self.wake, self.shutdown = threading.Event(), threading.Event()
         from .workbench import Workbench
         self.workbench = Workbench(self)
+        self.live = LivePair(mode, self.root)
         self.thread = None
         with self.store.tx():
             for run in self.store.runs():
@@ -162,7 +169,7 @@ class Runner:
                     run["ticket"] = None
                     if stage == "prepare_motion":
                         run.update(stage="plan", plan=None)
-                    if run.get("exposure_stops") and stage == "plan":
+                    if (run.get("exposure_stops") or run.get("exposure_log2_s")) and stage == "plan":
                         # A relative exposure change may already have reached the cameras.
                         run.update(status="stopped", next_due=None,
                                    question="Exposure adjustment interrupted. Read camera_exposure_status before a new adjustment.")
@@ -245,20 +252,25 @@ class Runner:
     def close(self):
         self.shutdown.set()
         self.wake.set()
+        with self.store.changed:
+            self.store.changed.notify_all()
         if self.thread:
             with self.store.tx():
                 pumping = any((r.get("ticket") or {}).get("stage") == "dispense" for r in self.store.runs())
             if pumping:
                 self.all_off()
             self.thread.join()
+        self.live.stop()
         self.workbench.shutdown()
         self.devices.close()
         self.store.close()
         for f in self.file_locks:
             f.close()
 
-    def require_idle_lab(self):
+    def require_idle_lab(self, *, camera=True):
         """Called while holding the store lock, before reserving or accessing idle equipment."""
+        if camera and self.live.status()["streaming"]:
+            raise ValueError("Stop the live camera pair in the viewer or use stop_live_cameras before capture.")
         for existing in self.store.runs():
             if existing["status"] == "desk_open":
                 raise ValueError(
@@ -268,7 +280,43 @@ class Runner:
             if reserves_equipment(existing):
                 raise ValueError("The lab is reserved. Finish or stop the active experiment before starting another.")
 
-    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None, spectrum_settings=None):
+    def _laser_ticket_valid(self, plan, leg, generation):
+        """A signed preview alone does not authorize an exposure at the device boundary."""
+        try:
+            run = self.store.get(plan["device_run_id"])
+        except KeyError:
+            return False
+        ticket = run.get("ticket") or {}
+        approved = run.get("plan") or {}
+        if (self.shutdown.is_set() or run["mode"] != self.mode or run["status"] != "running"
+                or run["approved_revision"] is None or run["approved_revision"] != run["revision"]
+                or not raman_sop.approved(run)
+                or run.get("uncertain") or ticket.get("stage") != run["stage"]
+                or ticket.get("generation") != generation):
+            return False
+        if run["protocol"] == "raman_focus":
+            route = approved["routes"][run["cycle_index"]]
+            if run["stage"] == "cycle_move":
+                return approved["device_proof"] == plan["device_proof"] and route["leg"] == leg
+            return (run["stage"] == "acquire_spectrum" and leg == "stationary"
+                    and plan.get("focus_parent") == approved["device_proof"]
+                    and plan.get("focus_leg") == route["leg"]
+                    and (run.get("focus_scan") or {}).get("device_proof") == plan["device_proof"])
+        if run["stage"] != "acquire_spectrum" or approved.get("device_proof") != plan["device_proof"]:
+            return False
+        if run["protocol"] == "spectrum":
+            return leg == "stationary"
+        return (run["protocol"] == "custom_cycle"
+                and approved["routes"][run["cycle_index"]]["leg"] == leg)
+
+    def check_printer_session(self, plan):
+        if self.mode != "hardware" or not plan or plan.get("purpose") == "spectrum":
+            return
+        owner = getattr(self.devices, "owner", None)
+        session = printer_only.session_for(owner, plan)
+        printer_only.check_plan(plan, session)
+
+    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None, spectrum_settings=None, exposure_log2_s=None, *, without_nano=False, return_home=True, focus=None, raman=None):
         goal = str(goal or "").strip()
         if (
             not goal
@@ -281,6 +329,12 @@ class Runner:
             )
         if self.mode == "hardware" and scenario != "drying":
             raise ValueError("Replay scenarios require simulation mode.")
+        if protocol == "raman_focus" or focus is not None:
+            if (protocol != "raman_focus" or speeds is None or type(without_nano) is not bool or return_home is not True
+                    or any(v is not None for v in (steps, motion, droplet_settings, pump_request, spectrum_settings))):
+                raise ValueError("A focus sweep requires its own targets, speeds, detector settings and return home.")
+            focus = raman_focus.FocusSweep.model_validate(focus)
+            focus.validate_mode(self.mode)
         if protocol == "footprint":
             motion = parse_manual_motion(goal, language)
         if motion is not None:
@@ -310,6 +364,11 @@ class Runner:
         )
         if motion is not None:
             run["motion_request"] = motion
+        if exposure_log2_s is not None:
+            if (protocol != "capture_camera_pair" or exposure_stops is not None
+                    or type(exposure_log2_s) is not int or not -13 <= exposure_log2_s <= -1):
+                raise ValueError("Invalid absolute camera exposure.")
+            run["exposure_log2_s"] = exposure_log2_s
         if exposure_stops is not None:
             if protocol != "capture_camera_pair" or type(exposure_stops) is not int or not 1 <= exposure_stops <= 4:
                 raise ValueError("Camera exposure adjustment requires a camera capture and 1 to 4 whole stops.")
@@ -322,8 +381,29 @@ class Runner:
             run["pump_request"] = pump_request
         if protocol == "spectrum":
             run["spectrum_settings"] = SpectrumSettings.model_validate(spectrum_settings).model_dump(exclude_none=True)
+            Laser.require_supported(self.mode, run["spectrum_settings"])
+            if raman is not None:
+                run["raman"] = raman_sop.prepare(self, raman, run["spectrum_settings"])
+        elif raman is not None:
+            raise ValueError("Dark and sample measurements require separate stationary detector previews.")
         if protocol == "custom_cycle":
             run["cycle_steps"] = normalized_steps(steps)
+            for step in run["cycle_steps"]:
+                Laser.require_supported(self.mode, step)
+            printer_only.check_route_options(run["cycle_steps"], droplet_settings,
+                                             without_nano=without_nano, return_home=return_home)
+            if without_nano or not return_home:
+                if speeds is None:
+                    raise ValueError("Specify this route's XY and Z speeds.")
+                run.update(without_nano=without_nano, return_home=return_home)
+        elif protocol == "raman_focus":
+            run.update(focus_request=focus.model_dump(exclude_none=True), without_nano=without_nano)
+            printer_only.check_request("custom_cycle", steps=focus.moves())
+        elif without_nano or not return_home:
+            raise ValueError("Route options require an ordered cycle.")
+        if (self.mode == "hardware" and getattr(getattr(self.devices, "owner", None), "printer_only", False) is True
+                and protocol not in ("capture_camera_pair", "spectrum", "raman_focus")):
+            printer_only.check_request(protocol, motion=motion, steps=run.get("cycle_steps"), settings=droplet_settings)
         if droplet_settings is not None:
             recipes = normalized_droplet_settings(droplet_settings)
             if protocol == "footprint":
@@ -340,7 +420,7 @@ class Runner:
         if source_pair:
             run["source_pair"] = source_pair
         with self.store.tx():
-            self.require_idle_lab()
+            self.require_idle_lab(camera=needs_cameras(protocol, run.get("cycle_steps")))
             self.save(
                 run,
                 "created",
@@ -363,7 +443,7 @@ class Runner:
             run["chat_deleted"] = True
             self.store.write(run)
 
-    def control(self, action, rid, *, revision=None, answer=None):
+    def control(self, action, rid, *, revision=None, answer=None, isolation_confirmed=False, raman_confirmed=False):
         if action == "inspect":
             return self.store.snapshot(rid)
         with self.store.tx():
@@ -380,15 +460,33 @@ class Runner:
                     raise ValueError(
                         "Open the current plan and approve its exact revision."
                     )
+                self.check_printer_session(r["plan"])
+                if r["protocol"] == "raman_focus":
+                    Laser.require_supported(self.mode, r["plan"]["focus"]["settings"])
+                if self.mode == "hardware" and printer_only.standalone(r["plan"]) and isolation_confirmed is not True:
+                    raise ValueError("Confirm pump power isolation in the exact MCP approval form.")
                 if r["plan"].get("blockers"):
                     raise ValueError("Resolve the blockers and refresh the preview before approval.")
                 if r["plan"].get("purpose") == "manual_pump" and not r["plan"].get("pump_enabled"):
                     raise ValueError("Manual pump control is disabled on this service.")
                 if r["plan"].get("purpose") == "manual_move" and not r["plan"].get("motion_enabled"):
                     raise ValueError("This route is preview-only. Resolve the motion lock and refresh the preview before approval.")
+                if raman_sop.required(r["plan"]):
+                    raman_sop.check_before_run(self, r)
+                    hardware = self.mode == "hardware" or r["mode"] == "hardware"
+                    if hardware and raman_confirmed is not True:
+                        raise ValueError("Confirm the Raman checks in this revision's MCP approval form.")
+                    r["raman_review"] = {
+                        "revision": revision, "version": raman_sop.VERSION, "sha256": raman_sop.DIGEST,
+                        "device_proof": r["plan"]["device_proof"], "operator_confirmed": hardware,
+                        "at": self.clock(), "role": r["plan"]["raman_sop"]["role"],
+                    }
+                    self.store.event(rid, self.clock(), "raman_sop_review", r["raman_review"])
                 r.update(
                     status="running", approved_revision=revision, next_due=self.clock()
                 )
+            elif r["stage"] == "raman_closeout" and status == "question":
+                raise ValueError("The detector has stopped. Verify emission off locally and use finish_raman_measurement.")
             elif action == "prepare_motion":
                 if (r.get("plan", {}) is None or r["plan"].get("purpose") != "manual_move" or status != "awaiting_approval"
                     or revision != r["revision"] or r["approved_revision"] is not None
@@ -521,6 +619,8 @@ class Runner:
 
     def interrupt(self, rid, stage):
         names = {"dispense": ["all_off"], "acquire_spectrum": ["stop_spectrum"]}.get(stage, ["stop_motion", "all_off"])
+        if stage in ("manual_move", "cycle_move") and printer_only.standalone(self.store.get(rid).get("plan") or {}):
+            names = ["stop_motion"]
         for name in names:
             try:
                 reply = self.devices.call(name, {})
@@ -565,24 +665,30 @@ class Runner:
             return False
         try:
             with self.store.tx():
-                r = next(
-                    (
-                        r
-                        for r in self.store.runs()
-                        if r["status"] in ("running", "planning")
-                        and not r["ticket"]
-                        and (r["next_due"] or 0) <= self.clock()
-                    ),
-                    None,
-                )
+                r = self.store.find(lambda item: item["status"] in ("running", "planning")
+                                    and not item["ticket"] and (item["next_due"] or 0) <= self.clock())
                 if not r or self.shutdown.is_set():
                     return False
                 if initial_run is not None and (
                     (r["id"], r["stage"], r["status"]) != (initial_run, "plan", "planning")
-                    or r["protocol"] not in ("custom_cycle", "manual_move", "capture_camera_pair", "spectrum")
+                    or r["protocol"] not in (*CYCLE_PROTOCOLS, "manual_move", "manual_pump",
+                                             "capture_camera_pair", "spectrum")
                 ):
                     return False
                 stage = r["stage"]
+                # A restart invalidates printer-only authorization. Check before
+                # creating a physical ticket so nothing is marked as interrupted.
+                if stage in PHYSICAL or stage == "cycle_capture":
+                    try:
+                        self.check_printer_session(r.get("plan"))
+                        if raman_sop.required(r.get("plan")):
+                            raman_sop.check_before_run(self, r)
+                            if not raman_sop.approved(r):
+                                raise ValueError("Current Raman SOP review required. Stop and request a new preview.")
+                    except (ValueError, OSError) as error:
+                        r.update(status="blocked", question=str(error), next_due=None)
+                        self.save(r, "session_changed", {"stage": stage, "error": str(error)})
+                        return True
                 ticket = {"id": uuid4().hex, "stage": stage}
                 if stage in PHYSICAL or stage == "cycle_capture":
                     try:
@@ -612,9 +718,12 @@ class Runner:
                     current["ticket"] = None
                     if stage == "prepare_motion":
                         current.update(stage="plan", plan=None)
-                    if r.get("exposure_stops") and stage == "plan":
+                    if (r.get("exposure_stops") or r.get("exposure_log2_s")) and stage == "plan":
                         current.update(status="stopped", next_due=None,
                                        question=f"{err}. Read camera_exposure_status before a new adjustment.")
+                    elif stage == "plan" and r["protocol"] == "capture_camera_pair" and current["status"] not in TERMINAL:
+                        # Read-only standalone photos must not strand the lab after a USB failure.
+                        current.update(status="stopped", next_due=None, question=str(err))
                     elif stage in PHYSICAL or current["status"] not in TERMINAL:
                         current.update(
                             status="blocked",
@@ -653,21 +762,37 @@ class Runner:
         preview_options = {key: r[key] for key in ("speeds", "droplet_settings") if key in r}
         if stage == "plan" and r["protocol"] == "capture_camera_pair":
             request = {"run_id": rid}
-            if "exposure_stops" in r:
-                request["exposure_stops"] = r["exposure_stops"]
-            pair = self.devices.call("capture_raw_pair", request)
+            request.update({k: r[k] for k in ("exposure_stops", "exposure_log2_s") if k in r})
+            try:
+                pair = self.devices.call("capture_raw_pair", request)
+            except Exception as err:
+                # A shared Windows reader can expose its video format late. Retry
+                # only plain standalone photos. Device actions are never retried here.
+                detail = str(err)
+                if (len(request) != 1 or "Could not restore camera exposure" in detail
+                        or not any(msg in detail for msg in ("has no shared Full HD", "No fresh Full HD pair"))):
+                    raise
+                with self.store.tx():
+                    active = self.store.get(rid)
+                    if (self.shutdown.is_set() or active["ticket"] != r["ticket"] or active["status"] != "planning"):
+                        raise
+                    self.store.event(rid, self.clock(), "camera_retry", {"error": detail})
+                pair = self.devices.call("capture_raw_pair", request)
             return {"status": "completed", "next_due": None,
                     "observations": [{**pair, "kind": "observation"}],
                     "report": {"mode": self.mode, "observations": 1, "summary": "Captured a camera pair."}}, pair
         if stage == "plan" and r["protocol"] == "spectrum":
             plan = self.devices.call("preview", {"purpose": "spectrum", "run_id": rid,
-                                                 "settings": r["spectrum_settings"]})
+                                                 "settings": r["spectrum_settings"], "raman": r.get("raman")})
             return {"plan": plan, "stage": "acquire_spectrum", "status": "awaiting_approval",
                     "revision": r["revision"] + 1}, plan
         if stage == "plan" and r["protocol"] in CYCLE_PROTOCOLS:
             request = {"purpose": r["protocol"], "run_id": rid, **preview_options}
             if r["protocol"] == "custom_cycle":
                 request["steps"] = r["cycle_steps"]
+                request.update({key: r[key] for key in ("without_nano", "return_home") if key in r})
+            elif r["protocol"] == "raman_focus":
+                request.update(focus=r["focus_request"], without_nano=r["without_nano"])
             plan = self.devices.call("preview", request)
             return {"plan": plan, "stage": "cycle_move", "cycle_index": 0,
                     "status": "awaiting_approval", "revision": r["revision"] + 1}, plan
@@ -694,6 +819,12 @@ class Runner:
             if plan["purpose"] != "manual_move" or plan["dose"] is not None or [route["leg"] for route in plan["routes"]] != ["manual_move"]:
                 raise ValueError("Expected one head movement with no dispensing.")
             plan["objective"] = r["goal"]
+            route = plan["routes"][0]
+            if (request.get("preset") and not route["waypoints"] and "unload_mesh" not in route
+                    and plan.get("preview_blocker") not in ("mesh_not_saved", "bed_mesh_active")):
+                message = "Bed mesh is already inactive." if request["preset"] == "mesh_only" else "Printer is already home."
+                return {"status": "completed", "next_due": None, "report": {
+                    "summary": message, "position": route["start"], "dispenses": 0}}, plan
             return {
                 "plan": plan, "stage": "manual_move", "status": "awaiting_approval",
                 "revision": r["revision"] + 1, "question": None, "approved_revision": None,
@@ -839,12 +970,25 @@ class Runner:
             }, updated
         if r["approved_revision"] != r["revision"]:
             raise ValueError("The current revision requires operator approval.")
+        if r["protocol"] == "raman_focus":
+            if stage == "focus_report":
+                from .focus_analysis import focus_report
+                result = focus_report(self.root, r)
+                return {"status": "completed", "next_due": None, "report": result}, result
+            return raman_focus.perform(self, r, stage)
         if r["protocol"] == "spectrum" and stage == "acquire_spectrum":
             reply = self.devices.call("acquire_spectrum", {"run_id": rid, "plan": plan, "leg": "stationary",
                                                             "generation": r["ticket"]["generation"]})
-            return {"status": "completed", "next_due": None, "observations": [reply],
-                    "report": {"mode": self.mode, "summary": "Synthetic spectrum recorded." if reply["synthetic"]
-                               else "Detector spectrum recorded.", "artifact": reply["csv"]}}, reply
+            reply.update(raman_sop.sample_result(self, plan, reply))
+            summary = "Synthetic spectrum recorded." if reply["synthetic"] else "Detector spectrum recorded."
+            output = {"mode": self.mode, "summary": summary, "artifact": reply["csv"], "quality": reply["quality"]}
+            if reply.get("corrected"):
+                output["corrected_artifact"] = reply["corrected"]["csv"]
+            patch = {"status": "completed", "next_due": None, "observations": [reply], "report": output}
+            if self.mode == "hardware" and plan["raman_sop"]["role"] == "sample":
+                patch.update(status="question", stage="raman_closeout",
+                             question="Verify emission off locally now. Review the saved scan and use finish_raman_measurement.")
+            return patch, reply
         if r["protocol"] in CYCLE_PROTOCOLS:
             index = r["cycle_index"]
             route = plan["routes"][index]
@@ -895,6 +1039,9 @@ class Runner:
                 "mode": self.mode, "position": reply["position"], "dispenses": 0,
                 "summary": "Printer confirmed the requested head position.",
             }
+            if "unloaded_profile" in reply:
+                result.update(unloaded_profile=reply["unloaded_profile"],
+                              summary="Active bed mesh unloaded. Saved profile preserved. Printer position confirmed.")
             return {"status": "completed", "report": result, "next_due": None}, reply
         if stage in ("reference", "observe"):
             if (

@@ -61,7 +61,7 @@ def _camera_inventory(cameras, system):
     ]
 
 
-def discover_equipment(mode, camera):
+def discover_equipment(mode, camera, device=None):
     """List candidates only. Never open a candidate serial port, a video stream or an SSH session."""
     system = platform.system()
     data = {"mode": mode, "platform": system, "serial_ports": [], "cameras": [], "spectrometers": [],
@@ -69,32 +69,35 @@ def discover_equipment(mode, camera):
     if mode == "simulation":
         data["issues"].append("simulation_only")
         return data
-    port = os.getenv("LAB_PUMP_PORT", "")
-    try:
-        data["serial_ports"] = [
-            {"port": item.device, "name": item.description,
-             "assigned": os.path.normcase(item.device) == os.path.normcase(port)}
-            for item in sorted(list_ports.comports(), key=lambda p: p.device)
-        ]
-    except (OSError, RuntimeError, ValueError):
-        data["issues"].append("port_scan_failed")
-    try:
-        inventory = camera.status(refresh=True)
-        if inventory.get("error"):
+    if device in (None, "pump"):
+        port = os.getenv("LAB_PUMP_PORT", "")
+        try:
+            data["serial_ports"] = [
+                {"port": item.device, "name": item.description,
+                 "assigned": os.path.normcase(item.device) == os.path.normcase(port)}
+                for item in sorted(list_ports.comports(), key=lambda p: p.device)
+            ]
+        except (OSError, RuntimeError, ValueError):
+            data["issues"].append("port_scan_failed")
+    if device in (None, "cameras"):
+        try:
+            inventory = camera.status(refresh=True)
+            if inventory.get("error"):
+                data["issues"].append("camera_scan_failed")
+            else:
+                data["cameras"] = _camera_inventory(inventory, system)
+        except (OSError, RuntimeError, KeyError, ValueError, subprocess.SubprocessError):
             data["issues"].append("camera_scan_failed")
+    if device in (None, "raman"):
+        if system == "Windows":
+            raman = spectrometer_status(refresh=True)
+            data["spectrometers"] = raman["devices"]
+            if raman.get("error"):
+                data["issues"].append("avaspec_error")
+            elif raman.get("busy"):
+                data["issues"].append("raman_busy")
         else:
-            data["cameras"] = _camera_inventory(inventory, system)
-    except (OSError, RuntimeError, KeyError, ValueError, subprocess.SubprocessError):
-        data["issues"].append("camera_scan_failed")
-    if system == "Windows":
-        raman = spectrometer_status(refresh=True)
-        data["spectrometers"] = raman["devices"]
-        if raman.get("error"):
-            data["issues"].append("avaspec_error")
-        elif raman.get("busy"):
-            data["issues"].append("raman_busy")
-    else:
-        data["issues"].append("avaspec_windows")
+            data["issues"].append("avaspec_windows")
     data["scanned_at"] = time.time()
     return data
 
@@ -128,6 +131,8 @@ def _printer(stage, system, t):
             return "limited", t(issue), [issue, "verify_printer"], facts
         if not stage.get("motion_enabled"):
             return "limited", t("motion_off"), ["motion_permission", "verify_printer"], facts
+        if stage.get("printer_only") is True:
+            return "connected", t("printer_only"), ["keep_isolated", "verify_printer"], facts
         return "connected", t("motion_online"), ["verify_printer"], facts
     login = "windows_login" if windows else "mac_login"
     if stage.get("host_configured") is False:
@@ -141,11 +146,23 @@ def _printer(stage, system, t):
     return "offline", t("no_printer"), ["check_network", "printer_host", login, "verify_printer"], facts
 
 
+def _isolated_pumps(board):
+    """Only an explicit printer-only configuration can substitute for Nano telemetry."""
+    return (board.get("printer_only") is True and board.get("connected") is False
+            and board.get("manual_enabled") is False and board.get("dispense_enabled") is False
+            and not any(board.get(k) for k in ("owner", "active_pulse", "output_state", "error")))
+
+
 def _pump(board, system, t):
     port = board.get("port") or board.get("configured_port")
     facts = {t("port"): port} if port else {}
     if board.get("owner"):
         return "reserved", t("desk_owner"), ["end_desk"], facts
+    if board.get("printer_only"):
+        if not _isolated_pumps(board):
+            return "unknown", t("isolation_conflict"), ["isolation_conflict"], facts
+        facts.update({t("dispensing"): t("disabled"), t("manual_pump"): t("disabled")})
+        return "disabled", t("isolated_pumps"), ["keep_isolated", "restore_pumps"], facts
     if not board.get("connected"):
         steps = ["connect_nano", "port_windows" if system == "Windows" else "port_unix", "verify_nano"]
         if not port:
@@ -266,7 +283,7 @@ def connection_report(status, reservation, language):
             "checked_at": time.time(), "reservation": reservation, "devices": devices}
 
 
-def readiness(status, report, task, channel, target_xy, outlet):
+def readiness(status, report, task, channel, target_xy, outlet, *, standalone=None):
     """Only equipment prerequisites. Route planning and approval still belong to the runner."""
     blockers = []
     devices = {d["id"]: d for d in report["devices"]}
@@ -280,7 +297,20 @@ def readiness(status, report, task, channel, target_xy, outlet):
     if task in {"move", "dispense"}:
         if devices["printer"]["state"] not in {"connected", "simulated"}:
             block("motion_unavailable", "printer")
-    if task in {"move", "dispense", "manual_pump"}:
+    pump_task = task in {"move", "dispense", "manual_pump"}
+    printer_only = status.get("printer", {}).get("printer_only")
+    if standalone is not None:
+        if task != "move":
+            raise ValueError("Printer-only checks apply to movement only.")
+        if standalone.get("available") is not True:
+            block("isolation_conflict")
+    elif pump_task and (printer_only or status["pump"].get("printer_only")):
+        if task != "move":
+            block("restore_pumps")
+        elif (status["mode"] != "hardware" or printer_only is not True
+              or not _isolated_pumps(status["pump"]) or devices["pump"]["state"] != "disabled"):
+            block("isolation_conflict")
+    elif pump_task:
         pump = status["pump"]
         if devices["pump"]["state"] not in {"connected", "simulated"}:
             block("nano_unavailable", "pump")
@@ -321,7 +351,10 @@ def readiness(status, report, task, channel, target_xy, outlet):
     return {"task": task, "mode": report["mode"], "checked_at": report["checked_at"],
             "equipment_ready": not blockers, "blockers": blockers, "reservation": report["reservation"],
             "channel": channel, "target_xy": target_xy, "outlet": outlet, "route_checked": False,
-            "devices": report["devices"]}
+            "devices": report["devices"],
+            **({"without_nano": True, "isolation": standalone,
+                "operator_confirmation": _translate(report["language"], "keep_isolated")}
+               if standalone is not None else {})}
 
 
 def explain_blockers(plan, language):
@@ -329,6 +362,7 @@ def explain_blockers(plan, language):
         "motionLocked": "motion_permission", "cycleDosingLocked": "dose_permission",
         "cycleWorkingZ": "height_setup", "cyclePrinterOffline": "check_network",
         "bedMeshPreview": "mesh", "cyclePumpUnavailable": "verify_nano",
+        "cycleIsolationRequired": "route_isolation",
         "cycleCameraUnavailable": "verify_registered", "cycleRawPairUnavailable": "verify_cameras",
         "cyclePulseUnsupported": "check_firmware", "spectrumDriverUnavailable": "avaspec_error",
         "spectrumSelectSerial": "select_serial", "spectrumNotFound": "usb_raman",

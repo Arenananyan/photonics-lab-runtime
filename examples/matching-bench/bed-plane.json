@@ -1,0 +1,74 @@
+{
+  "scope": "Reference pixel positions only. Verify camera order and recalibrate on the local bed.",
+  "image_size": [
+    1920,
+    1080
+  ],
+  "camera_ids": [
+    "",
+    ""
+  ],
+  "anchors": [
+    {
+      "mark": "A",
+      "xy_mm": [
+        0.0,
+        0.0
+      ],
+      "first_px": [
+        1100.0,
+        442.0
+      ],
+      "second_px": [
+        1417.0,
+        226.0
+      ]
+    },
+    {
+      "mark": "B",
+      "xy_mm": [
+        200.0,
+        0.0
+      ],
+      "first_px": [
+        639.0,
+        257.0
+      ],
+      "second_px": [
+        874.0,
+        260.0
+      ]
+    },
+    {
+      "mark": "C",
+      "xy_mm": [
+        200.0,
+        200.0
+      ],
+      "first_px": [
+        564.0,
+        946.0
+      ],
+      "second_px": [
+        710.0,
+        809.0
+      ]
+    },
+    {
+      "mark": "D",
+      "xy_mm": [
+        0.0,
+        200.0
+      ],
+      "first_px": [
+        1100.0,
+        1003.0
+      ],
+      "second_px": [
+        1273.0,
+        937.0
+      ]
+    }
+  ],
+  "mark_templates": "abcd-marks.png"
+}

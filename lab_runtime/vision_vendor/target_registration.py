@@ -50,20 +50,24 @@ def load_target_profile(profile_path):
     return ids, world, expected, tiles, hashlib.sha256(data + raw).hexdigest()
 
 
-def _observed_point(gray, template, expected, label):
-    # Search beyond the accepted displacement so a large or ambiguous movement is visible.
-    x, y = np.rint(expected).astype(int)
-    if not (21 <= x < gray.shape[1] - 21 and 21 <= y < gray.shape[0] - 21):
-        raise ValueError(f"Reference mark {label} is too close to the frame boundary.")
+def _unique_peak(search, template, label):
     if float(template.std()) < 1:
         raise ValueError(f"Reference mark {label} has no distinctive template.")
-    search = gray[y-21:y+22, x-21:x+22]
     scores = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
     _, score, _, (u, v) = cv2.minMaxLoc(scores)
     # Adjacent responses describe the same physical dot.
     scores[max(v-3, 0):v+4, max(u-3, 0):u+4] = -1
     if score < 0.65 or score - float(scores.max()) < 0.10:
         raise ValueError(f"Reference mark {label} is missing or ambiguous; check lighting and framing.")
+    return u, v, score
+
+
+def _observed_point(gray, template, expected, label):
+    # Search beyond the accepted displacement so a large or ambiguous movement is visible.
+    x, y = np.rint(expected).astype(int)
+    if not (21 <= x < gray.shape[1] - 21 and 21 <= y < gray.shape[0] - 21):
+        raise ValueError(f"Reference mark {label} is too close to the frame boundary.")
+    u, v, score = _unique_peak(gray[y-21:y+22, x-21:x+22], template, label)
     delta = np.array([u-12, v-12])
     if np.linalg.norm(delta) > 10:
         raise ValueError(f"Reference mark {label} moved too far; check the sheet and camera mounting.")
@@ -72,7 +76,12 @@ def _observed_point(gray, template, expected, label):
 
 def register_target_pair(images, camera_ids, profile_path):
     """Return fresh pixel-to-bed homographies in capture order and all eight observed marks."""
-    ids, world, expected, tiles, revision = load_target_profile(profile_path)
+    return register_loaded_pair(images, camera_ids, load_target_profile(profile_path))
+
+
+def register_loaded_pair(images, camera_ids, profile):
+    """Apply the ordinary registration checks to an installed or proposed profile."""
+    ids, world, expected, tiles, revision = profile
     if list(camera_ids or []) != ids:
         raise ValueError("The target calibration camera identities or order differ from this capture.")
     if len(images) != 2 or any(not isinstance(im, np.ndarray) or im.dtype != np.uint8 or

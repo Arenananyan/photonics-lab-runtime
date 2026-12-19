@@ -6,6 +6,8 @@ MAX_Z_SPEED = 30.0
 MAX_ABSOLUTE_XY_SPEED = 60.0
 DEFAULT_SPEED = 20.0
 DEFAULT_Z_SPEED = 20.0
+MAX_PATH_POINTS = 100
+TRAVEL_CLEARANCE_MM = 20.0
 POSITION_TOLERANCE = 0.002
 # Arithmetic noise seen in the firmware's interpolated idle reports. Applies
 # only to telemetry; planned/rounded command targets retain strict bounds.
@@ -308,6 +310,57 @@ def absolute_geometry(state, target, speed, *, clearance_path=False, z_speed=Non
             'moves_z': moves_z, 'speed_mm_s': speed, 'z_speed_mm_s': z_speed,
             'step_speeds_mm_s': step_speeds, 'nominal_seconds': nominal,
             'timeout': timeout, 'z_offset_mm': z_offset}
+
+
+def path_points(points, limits=None):
+    """Only fixed-height absolute coordinates, with no actions or executable text."""
+    if not isinstance(points, list) or not 2 <= len(points) <= MAX_PATH_POINTS:
+        raise SafetyError('Specify 2..%d points for continuous motion' % MAX_PATH_POINTS)
+    targets = []
+    for point in points:
+        position = xyz(point, 'Path point')
+        if len(point) != 3:
+            raise SafetyError('Each path point needs exactly three coordinates')
+        requested, target = absolute_target(dict(zip('xyz', position)), limits)
+        if requested[2] < TRAVEL_CLEARANCE_MM:
+            raise SafetyError('Continuous motion requires absolute Z of at least %g mm for lateral travel'
+                              % TRAVEL_CLEARANCE_MM)
+        if targets and target[2] != targets[0][2]:
+            raise SafetyError('Separate height changes from continuous XY motion')
+        if targets and target == targets[-1]:
+            raise SafetyError('Adjacent path points overlap at printer precision')
+        targets.append(target)
+    return targets
+
+
+def plan_path(state, points, speed, *, allow_mesh_geometry=False):
+    """Queue one open or closed XY polyline, with a single synchronization at the end."""
+    targets = path_points(points, travel_limits(state))
+    result = absolute_geometry(state, dict(zip('xyz', points[0])), speed,
+                               allow_mesh_geometry=allow_mesh_geometry)
+    start = result['start']
+    if result['moves_z'] or start[2] < TRAVEL_CLEARANCE_MM - REPORT_ROUNDOFF:
+        raise SafetyError('Reach the approved path height before continuous motion')
+    # A verified entry or a previous move may already have reached the first vertex.
+    # Never discard the rest of a closed path just because start and end coincide.
+    if not result['targets']:
+        targets = targets[1:]
+    for point in targets:
+        point[2] = start[2]
+        check_target(point, result['firmware_limits_mm'])
+    feed = result['speed_mm_s']
+    nominal = sum(math.hypot(b[0] - a[0], b[1] - a[1])
+                  for a, b in zip([start] + targets, targets)) / feed
+    timeout = 20 + nominal * 2 + len(targets) * 0.1
+    if timeout > 300:
+        raise SafetyError('Path is too long/slow for the 300-second watchdog deadline')
+    result.pop('target')
+    result.update(path=points, targets=targets, end=targets[-1], nominal_seconds=nominal,
+                  timeout=timeout, step_speeds_mm_s=[feed] * len(targets))
+    if not allow_mesh_geometry:
+        lines = ['G1 X%.3f Y%.3f F%.6f' % (point[0], point[1], feed * 60) for point in targets]
+        result['script'] = '\n'.join(['G90'] + lines + ['M400'])
+    return result
 
 
 def plan_absolute(state, target, speed, *, clearance_path=False, z_speed=None):

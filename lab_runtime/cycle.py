@@ -1,10 +1,17 @@
 """Public step schema shared by the chat tool, HTTP API and device planner."""
 
+import math
+from itertools import groupby
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from .hardware.printer_policy import MAX_ABSOLUTE_XY_SPEED, MAX_Z_SPEED
+from .hardware.printer_policy import (
+    MAX_ABSOLUTE_XY_SPEED, MAX_PATH_POINTS, MAX_Z_SPEED, TRAVEL_CLEARANCE_MM, path_points,
+)
+
+CIRCLE_SEGMENTS = 96
+MAX_CIRCLE_SEGMENTS = 97
 
 
 class CycleSpeeds(BaseModel):
@@ -74,6 +81,64 @@ class MoveStep(Step):
     target_xyz: XYZ = Field(description="Tool target X, Y in bed millimetres, followed by absolute printer Z.")
 
 
+class PathStep(Step):
+    """A continuous sequence of fixed-height XY moves within a cycle."""
+    action: Literal["path"]
+    tool: Literal["nozzle", "raman"]
+    targets_xyz: Annotated[list[XYZ], Field(min_length=2, max_length=MAX_PATH_POINTS)]
+
+    @model_validator(mode="after")
+    def check_geometry(self):
+        path_points(self.targets_xyz)
+        return self
+
+
+def circle_points(spec):
+    """A circle is just a closed waypoint path, optionally approached through its center."""
+    x, y, z = spec["center_xyz"]
+    r, count = spec["radius_mm"], spec["segments"]
+    angle = (-1 if spec["clockwise"] else 1) * math.tau / count
+    rim = [[x + r * math.cos(i * angle), y + r * math.sin(i * angle), z] for i in range(count)]
+    if len({(round(a, 3), round(b, 3)) for a, b, _ in rim}) != count:
+        raise ValueError("These circle points overlap at printer precision. Increase radius or reduce segments.")
+    return ([spec["center_xyz"]] if spec.get("visit_center") else []) + rim + [rim[0]]
+
+
+class CircleStep(Step):
+    action: Literal["circle"]
+    tool: Literal["nozzle", "raman"]
+    center_xyz: XYZ
+    radius_mm: float = Field(gt=0)
+    segments: int = Field(default=CIRCLE_SEGMENTS, ge=3, le=MAX_CIRCLE_SEGMENTS)
+    clockwise: bool = False
+    visit_center: bool = False
+
+    @model_validator(mode="after")
+    def check_geometry(self):
+        path_points(circle_points(self.model_dump()))
+        return self
+
+
+def ordered_moves(steps, continuous):
+    """Join compatible moves in new requests only. Saved and approved steps stay unchanged."""
+    if not continuous:
+        return steps
+
+    def group_key(step):
+        if step["action"] == "move" and step["target_xyz"][2] >= TRAVEL_CLEARANCE_MM:
+            return step["tool"], round(step["target_xyz"][2], 3)
+        return None
+
+    result = []
+    for key, group in groupby(steps, key=group_key):
+        items = list(group)
+        if key is None or len(items) == 1:
+            result.extend(items)
+        else:
+            result.append({"action": "path", "tool": key[0], "targets_xyz": [s["target_xyz"] for s in items]})
+    return result
+
+
 class CaptureStep(Step):
     action: Literal["capture"]
 
@@ -83,6 +148,12 @@ class CameraPairStep(Step):
     action: Literal["camera_pair"]
 
 
+class LaserExposure(Step):
+    """One scan only. The detector integration and averaging determine the exposure window."""
+    controller_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$", description="Controller identity from laser_status, never a COM port.")
+    power_pct: int = Field(ge=10, le=100, description="Explicit simulated controller setting in percent, not mW.")
+
+
 class SpectrumSettings(Step):
     integration_ms: float = Field(ge=0.01, le=60000, description="Detector integration time in ms per scan.")
     averages: int = Field(default=1, ge=1, le=100)
@@ -90,11 +161,14 @@ class SpectrumSettings(Step):
                                description="AvaSpec USB serial. Required if multiple instruments are detected.")
     excitation_nm: float | None = Field(default=None, ge=1, le=100000,
                                         description="Known excitation wavelength for calculating shift only.")
+    laser: LaserExposure | None = Field(default=None, description="Optional 785 nm simulation only. Omit for a detector-only scan.")
 
     @model_validator(mode="after")
     def bounded_exposure(self):
         if self.integration_ms * self.averages > 60000:
             raise ValueError("Integration time times averages may not exceed 60000 ms per spectrum.")
+        if self.laser is not None and self.excitation_nm != 785:
+            raise ValueError("A laser exposure requires explicit 785 nm excitation.")
         return self
 
 
@@ -107,7 +181,7 @@ class HomeStep(Step):
     action: Literal["home"]
 
 
-CycleStep = Annotated[PumpStep | DropletStep | MoveStep | CaptureStep | CameraPairStep | SpectrumStep | HomeStep, Field(discriminator="action")]
+CycleStep = Annotated[PumpStep | DropletStep | MoveStep | PathStep | CircleStep | CaptureStep | CameraPairStep | SpectrumStep | HomeStep, Field(discriminator="action")]
 CycleSteps = Annotated[list[CycleStep], Field(min_length=1, max_length=100)]
 _steps = TypeAdapter(CycleSteps)
 
