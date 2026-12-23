@@ -19,6 +19,7 @@ class FocusTarget(Step):
     verified_z_mm: Annotated[list[Height], Field(min_length=3, max_length=99)] = Field(
         description="Individually cleared absolute printer Z coordinates. Never lens gaps or inferred heights.")
     band_cm1: Band | None = Field(default=None, description="Optional sample-specific Raman shift interval in cm^-1.")
+    preserve_order: bool = Field(default=False, description="Keep an explicit reviewed simulation search order.")
 
     @model_validator(mode="after")
     def distinct_heights(self):
@@ -27,7 +28,8 @@ class FocusTarget(Step):
             raise ValueError("Enter absolute printer Z heights with at most three decimal places.")
         if any(a - b <= 2 * POSITION_TOLERANCE for a, b in zip(heights, heights[1:])):
             raise ValueError("Z heights must be distinct at the printer's position tolerance.")
-        self.verified_z_mm = heights
+        if not self.preserve_order:
+            self.verified_z_mm = heights
         if self.band_cm1 and self.band_cm1[0] >= self.band_cm1[1]:
             raise ValueError("Choose an increasing Raman shift interval.")
         return self

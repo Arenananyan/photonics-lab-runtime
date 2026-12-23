@@ -11,7 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .cycle import CycleSpeeds, SpectrumSettings, droplet_recipe, normalized_droplet_settings, normalized_steps
-from . import printer_only, raman_focus, raman_sop
+from . import motion_review, printer_only, raman_focus, raman_sop
+from . import lcu_sequence as lcu
 from .hardware.pump import pulse_duration_ms
 from .hardware.laser import Laser
 from .manual_motion import parse_manual_motion, parse_pump_target, parse_raman_target
@@ -68,6 +69,11 @@ def preset(mode):
 
 
 def report(run, reason):
+    if run.get("mode") == "simulation" and run.get("lcu_sequence"):
+        state = "pending" if run.get("ticket") else "simulated_off"
+        return {**lcu.sequence_report(run["lcu_sequence"]["powers_pct"], run["observations"],
+                                      "operator_stop" if reason == "Stopped by operator." else "reconciled", state),
+                "reason": reason}
     if run.get("protocol") == "manual_move":
         return {"summary": reason, "mode": run["mode"], "dispenses": 0}
     if run.get("protocol") in CYCLE_PROTOCOLS or run.get("protocol") in ("manual_pump", "detect_drops", "detect_glass", "workbench", "capture_camera_pair"):
@@ -117,9 +123,11 @@ class Runner:
                 ) from None
             self.file_locks.append(handle)
         self.store = Store(self.root / "journal.sqlite3")
+        self.motion_session = uuid4().hex
         owner = getattr(devices, "owner", None)
         if isinstance(getattr(owner, "laser", None), Laser):
             owner.laser_ticket_valid = self._laser_ticket_valid
+            owner.motion_ticket_valid = self._motion_ticket_valid
         self.provider, self.graph, self.clock = provider, science_graph(provider), clock
         self.step_lock = threading.Lock()
         self.wake, self.shutdown = threading.Event(), threading.Event()
@@ -280,6 +288,25 @@ class Runner:
             if reserves_equipment(existing):
                 raise ValueError("The lab is reserved. Finish or stop the active experiment before starting another.")
 
+    def _motion_ticket_valid(self, plan, leg, generation):
+        """Recheck the exact in-flight leg after the private device server validates its signature."""
+        try:
+            run = self.store.get(plan["device_run_id"])
+            ticket = run.get("ticket") or {}
+            stage = run["stage"]
+            if (self.shutdown.is_set() or run["mode"] != self.mode or run["status"] != "running"
+                    or run.get("uncertain") or ticket.get("stage") != stage
+                    or generation is None or ticket.get("generation") != generation
+                    or (run.get("plan") or {}).get("device_proof") != plan["device_proof"]
+                    or not motion_review.has_confirmation(run, self.motion_session)):
+                return False
+            if stage == "cycle_move":
+                return leg == plan["routes"][run["cycle_index"]]["leg"]
+            return (stage in ("manual_move", "approach", "return", "retarget", "inspection_return")
+                    and leg == ("return" if stage == "inspection_return" else stage))
+        except (KeyError, IndexError, TypeError, ValueError):
+            return False
+
     def _laser_ticket_valid(self, plan, leg, generation):
         """A signed preview alone does not authorize an exposure at the device boundary."""
         try:
@@ -305,6 +332,9 @@ class Runner:
         if run["stage"] != "acquire_spectrum" or approved.get("device_proof") != plan["device_proof"]:
             return False
         if run["protocol"] == "spectrum":
+            if "lcu_sequence" in approved:
+                return (self.mode == "simulation" and ticket.get("lcu_leg") == leg
+                        and leg == lcu.next_leg(run))
             return leg == "stationary"
         return (run["protocol"] == "custom_cycle"
                 and approved["routes"][run["cycle_index"]]["leg"] == leg)
@@ -316,7 +346,7 @@ class Runner:
         session = printer_only.session_for(owner, plan)
         printer_only.check_plan(plan, session)
 
-    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None, spectrum_settings=None, exposure_log2_s=None, *, without_nano=False, return_home=True, focus=None, raman=None):
+    def create(self, goal, language="en", scenario="drying", protocol="footprint", pump_request=None, source_pair=None, steps=None, speeds=None, motion=None, droplet_settings=None, exposure_stops=None, spectrum_settings=None, exposure_log2_s=None, *, without_nano=False, return_home=True, focus=None, raman=None, lcu_sequence=None):
         goal = str(goal or "").strip()
         if (
             not goal
@@ -339,6 +369,8 @@ class Runner:
             motion = parse_manual_motion(goal, language)
         if motion is not None:
             protocol = "manual_move"
+        if lcu_sequence is not None and (protocol != "spectrum" or raman is not None or steps is not None):
+            raise ValueError("Use a separate stationary LCU sequence without movement or supervised samples.")
         run = dict(
             id=uuid4().hex,
             goal=goal,
@@ -382,6 +414,8 @@ class Runner:
         if protocol == "spectrum":
             run["spectrum_settings"] = SpectrumSettings.model_validate(spectrum_settings).model_dump(exclude_none=True)
             Laser.require_supported(self.mode, run["spectrum_settings"])
+            if lcu_sequence is not None:
+                run["lcu_sequence"] = lcu.LcuSequence.bind(self.mode, run["spectrum_settings"], lcu_sequence)
             if raman is not None:
                 run["raman"] = raman_sop.prepare(self, raman, run["spectrum_settings"])
         elif raman is not None:
@@ -443,7 +477,8 @@ class Runner:
             run["chat_deleted"] = True
             self.store.write(run)
 
-    def control(self, action, rid, *, revision=None, answer=None, isolation_confirmed=False, raman_confirmed=False):
+    def control(self, action, rid, *, revision=None, answer=None, isolation_confirmed=False, raman_confirmed=False,
+                shutdown_confirmed=False, motion_confirmation=None):
         if action == "inspect":
             return self.store.snapshot(rid)
         with self.store.tx():
@@ -471,6 +506,15 @@ class Runner:
                     raise ValueError("Manual pump control is disabled on this service.")
                 if r["plan"].get("purpose") == "manual_move" and not r["plan"].get("motion_enabled"):
                     raise ValueError("This route is preview-only. Resolve the motion lock and refresh the preview before approval.")
+                if motion_review.required(r["plan"], self.mode):
+                    if motion_confirmation != motion_review.request_key(r, self.motion_session):
+                        raise ValueError("Verify laser emission is off locally and confirm it in the current MCP approval form.")
+                    r["laser_off_review"] = {
+                        "revision": revision, "device_proof": r["plan"]["device_proof"],
+                        "request_key": motion_confirmation, "operator_reports_emission_off": True,
+                        "emission_readback": False, "at": self.clock(),
+                    }
+                    self.store.event(rid, self.clock(), "laser_off_review", r["laser_off_review"])
                 if raman_sop.required(r["plan"]):
                     raman_sop.check_before_run(self, r)
                     hardware = self.mode == "hardware" or r["mode"] == "hardware"
@@ -483,7 +527,7 @@ class Runner:
                     }
                     self.store.event(rid, self.clock(), "raman_sop_review", r["raman_review"])
                 r.update(
-                    status="running", approved_revision=revision, next_due=self.clock()
+                    status="running", approved_revision=revision, next_due=self.clock(), question=None
                 )
             elif r["stage"] == "raman_closeout" and status == "question":
                 raise ValueError("The detector has stopped. Verify emission off locally and use finish_raman_measurement.")
@@ -532,6 +576,13 @@ class Runner:
                     question=None,
                 )
                 r["resume_status"] = None
+                if (r["status"] == "running" and r["approved_revision"] is not None
+                        and r["stage"] in PHYSICAL | {"reference", "cycle_capture"}
+                        and motion_review.required(r.get("plan"), self.mode)):
+                    # Preserve the approved plan and progress. A partial cycle must never run from the start.
+                    r.update(status="awaiting_approval", next_due=None, laser_off_review=None,
+                             motion_review_nonce=uuid4().hex,
+                             question="Recheck laser emission locally and use approve_revision to continue this route.")
             elif (
                 action == "answer"
                 and status == "question"
@@ -567,6 +618,9 @@ class Runner:
                     next_due=None,
                     report=report(r, "Stopped by operator."),
                 )
+                if raman_sop.needs_shutdown_check(r):
+                    r.update(status="blocked", uncertain="acquire_spectrum",
+                             question="Detector stopped. Verify emission off locally and use reconcile_interruption.")
             elif (
                 action == "reconcile"
                 and r["uncertain"]
@@ -577,6 +631,14 @@ class Runner:
                     raise ValueError(
                         "Wait for the in-flight device call to settle before reconciliation."
                     )
+                if raman_sop.needs_shutdown_check(r):
+                    if shutdown_confirmed is not True or revision != r["revision"]:
+                        raise ValueError("Verify emission off locally and confirm this revision via reconcile_interruption.")
+                    r["raman_interruption_closeout"] = {
+                        "revision": revision, "operator_reports_emission_off": True,
+                        "emission_readback": False, "at": self.clock(),
+                    }
+                    self.store.event(rid, self.clock(), "raman_interruption_closeout", r["raman_interruption_closeout"])
                 # Explicit operator evidence closes this run. A new dose needs a new approved experiment.
                 r.update(
                     status="stopped",
@@ -658,6 +720,22 @@ class Runner:
                 self.store.event(moving, self.clock(), "all_off_reply", reply)
         return reply
 
+    def _settle_lcu_stop(self, run, stage):
+        """Release an interrupted simulation only after its acquisition has unwound and reports off."""
+        if (self.mode != "simulation" or run["mode"] != "simulation" or stage != "acquire_spectrum"
+                or run.get("uncertain") != stage or "lcu_sequence" not in (run.get("plan") or {})
+                or (run.get("report") or {}).get("stop_reason") != "operator_stop"):
+            return False
+        try:
+            state = self.devices.call("laser_status", {})
+        except Exception:
+            return False
+        if state.get("emission") != "simulated_off" or state.get("active_exposure") is not None:
+            return False
+        run.update(status="stopped", uncertain=None, question=None, next_due=None,
+                   report=report(run, "Stopped by operator."))
+        return True
+
     def tick(self, *, initial_run=None):
         # A synchronous caller may wait for the first result. It must
         # never dispatch a later stage or another experiment on that caller's behalf.
@@ -681,6 +759,9 @@ class Runner:
                 if stage in PHYSICAL or stage == "cycle_capture":
                     try:
                         self.check_printer_session(r.get("plan"))
+                        if (motion_review.required(r.get("plan"), self.mode)
+                                and not motion_review.has_confirmation(r, self.motion_session)):
+                            raise ValueError("Current laser-off confirmation missing. Review the route before resuming.")
                         if raman_sop.required(r.get("plan")):
                             raman_sop.check_before_run(self, r)
                             if not raman_sop.approved(r):
@@ -690,6 +771,8 @@ class Runner:
                         self.save(r, "session_changed", {"stage": stage, "error": str(error)})
                         return True
                 ticket = {"id": uuid4().hex, "stage": stage}
+                if stage == "acquire_spectrum" and "lcu_sequence" in (r.get("plan") or {}):
+                    ticket["lcu_leg"] = lcu.next_leg(r)
                 if stage in PHYSICAL or stage == "cycle_capture":
                     try:
                         ticket["generation"] = self.devices.call("permit", {})[
@@ -716,6 +799,9 @@ class Runner:
                 with self.store.tx():
                     current = self.store.get(r["id"])
                     current["ticket"] = None
+                    if self._settle_lcu_stop(current, stage):
+                        self.save(current, "simulated_stop", {"stage": stage, "detail": str(err)})
+                        return True
                     if stage == "prepare_motion":
                         current.update(stage="plan", plan=None)
                     if (r.get("exposure_stops") or r.get("exposure_log2_s")) and stage == "plan":
@@ -744,6 +830,9 @@ class Runner:
                 if current["ticket"] != ticket:
                     raise RuntimeError("Experiment step ownership changed.")
                 current["ticket"] = None
+                if self._settle_lcu_stop(current, stage):
+                    self.save(current, "simulated_stop", {"stage": stage})
+                    return True
                 if not current["uncertain"] and original_status not in TERMINAL:
                     current.update(patch)
                     if original_status == "paused" and current["status"] in (
@@ -783,7 +872,8 @@ class Runner:
                     "report": {"mode": self.mode, "observations": 1, "summary": "Captured a camera pair."}}, pair
         if stage == "plan" and r["protocol"] == "spectrum":
             plan = self.devices.call("preview", {"purpose": "spectrum", "run_id": rid,
-                                                 "settings": r["spectrum_settings"], "raman": r.get("raman")})
+                                                 "settings": r["spectrum_settings"], "raman": r.get("raman"),
+                                                 "lcu_sequence": r.get("lcu_sequence")})
             return {"plan": plan, "stage": "acquire_spectrum", "status": "awaiting_approval",
                     "revision": r["revision"] + 1}, plan
         if stage == "plan" and r["protocol"] in CYCLE_PROTOCOLS:
@@ -977,9 +1067,13 @@ class Runner:
                 return {"status": "completed", "next_due": None, "report": result}, result
             return raman_focus.perform(self, r, stage)
         if r["protocol"] == "spectrum" and stage == "acquire_spectrum":
-            reply = self.devices.call("acquire_spectrum", {"run_id": rid, "plan": plan, "leg": "stationary",
+            leg = r["ticket"].get("lcu_leg", "stationary")
+            reply = self.devices.call("acquire_spectrum", {"run_id": rid, "plan": plan, "leg": leg,
                                                             "generation": r["ticket"]["generation"]})
-            reply.update(raman_sop.sample_result(self, plan, reply))
+            if "lcu_sequence" not in plan or reply.get("simulated_usb_loss") is not True:
+                reply.update(raman_sop.sample_result(self, plan, reply))
+            if "lcu_sequence" in plan:
+                return lcu.record_scan(r, reply, self.clock())
             summary = "Synthetic spectrum recorded." if reply["synthetic"] else "Detector spectrum recorded."
             output = {"mode": self.mode, "summary": summary, "artifact": reply["csv"], "quality": reply["quality"]}
             if reply.get("corrected"):

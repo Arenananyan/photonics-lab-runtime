@@ -37,6 +37,13 @@ def device_server(owner):
         return await asyncio.to_thread(owner.call, "read_laser_controller_id", {"port": port})
 
     @server.tool
+    async def lcu_visa(action: Literal["status", "prepare", "receive", "cancel"], ticket: str | None = None,
+                       follow_adapter: bool = False) -> dict:
+        """Resolve the saved USB adapter or legacy COM10 and consume at most one private receive permit."""
+        return await asyncio.to_thread(owner.call, "lcu_visa", {"action": action, "ticket": ticket,
+                                                               "follow_adapter": follow_adapter})
+
+    @server.tool
     async def laser_status(adapter_id: str | None = None) -> dict:
         """Read USB descriptors and report whether a verified controller is available."""
         return await asyncio.to_thread(owner.call, "laser_status", {"adapter_id": adapter_id})

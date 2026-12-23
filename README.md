@@ -101,6 +101,8 @@ Disconnect power from all four pump motors and check the entire path before appr
 
 **One approval per path.** Use a single `preview_waypoints` for ordered XYZ points or `preview_circle` for a circle. The service checks the full path before approval. Open and closed paths use the same continuous motion planner. In `preview_waypoints` and `preview_cycle`, adjacent moves of one tool at a fixed Z of at least 20 mm share one printer program. Set `continuous=false` for individual move stops. Height or tool changes, clearance moves, home and instrument actions retain their own checks. A changed route requires a new review. The operator confirms the isolated pump power and clear path in the same approval form. Use `revise_motion_preview` to change speeds or isolation on a pending dry path. If blocked, keep the route together and resolve the reported issue. Do not send one request per point.
 
+**Before physical motion**, check locally that laser emission is off or no laser is installed. In the `approve_revision` form, confirm that check and approve the exact route together. Keep emission off throughout the route, including the return. An unchecked box leaves the run pending. The confirmation applies to this revision and service session. Resuming paused travel requires a fresh check before continuing from the saved step. The `laser_off_review` in `run_status` records what the operator reported. MCP cannot verify or switch off the physical beam.
+
 This `preview_circle` example visits the center, traces a continuous circle at Z200 and finishes on the rim.
 
 ```json
@@ -276,6 +278,18 @@ Approve the exact revision. After acquisition use `read_spectrum` to show the pl
 
 ### Check the laser USB cable and rehearse a scan
 
+Use `lcu_status` to distinguish the IPS package, installed Windows app and USB evidence. The [LCU and per-object focus guide](lab_runtime/raman-focus.md) covers the optional supervised GUI, offline rehearsal and matched measurements. The service never installs drivers, changes voltage or toggles physical emission.
+
+On the 64-bit Windows hardware service, ask “Find the saved laser adapter” for `lcu_visa_status()`. It follows the saved USB identity across COM number changes without opening a serial port. The separate [connect_lcu diagnostic](lab_runtime/raman-focus.md#check-the-hardware-connection) opens one receive-only session after the operator verifies physical power isolation and the NI MAX port binding. It closes the session automatically. Neither tool switches the beam or sets power.
+
+For a [supervised focus search](lab_runtime/raman-focus.md#compare-supervised-measurements), give MCP a starting relative power, an optional list of other settings to consider and cleared printer heights for each object. The planner compares equal-power scans and can propose a new trial after a weak result. The operator applies the physical setting independently, reports the observed value and confirms emission off in MCP. An interrupted sample also requires a shutdown check.
+
+Ask “Rehearse laser controls offline” to check a sequence of `set_power`, `on` and `off` with `rehearse_lcu_controls`. This calculation works on either service and never opens a device, creates an experiment or changes a setting.
+
+Ask “Simulate the last saved virtual COM recording and show the marked actions” for [`simulate_lcu_capture`](lab_runtime/raman-focus.md#simulate-a-saved-virtual-com-recording). It plots the observed transitions in memory, with a separate indication if the model was still active at the last read. It cannot validate a physical command or send a recording to a port.
+
+To generate a new signal from virtual panel settings, use [`simulate_lcu_signals`](lab_runtime/raman-focus.md#simulate-the-lcu-panel). The inputs are video time, toggle state and raw slider index. You can optionally compare the predicted values against an existing recording. The tool is offline in both service modes.
+
 Ask “Read the laser controller ID on COM10” to call `read_laser_controller_id(port="COM10")`. This read-only tool checks the operating system's USB inventory. It never opens a serial port, sends bytes, requests a measurement or reserves the lab. On other platforms use the exact port name from `laser_status()`.
 
 When the data directory contains a local `laser-label.json`, the tool compares the current USB vendor ID, product ID and serial against the recorded adapter. Omitting `port` locates the unique matching adapter even if its port number changed. A missing, ambiguous, reassigned or pump port cannot inherit a label. The optional record below is an example. Use the exact `adapter_id` from a confirmed cable check and the identifiers printed on the unit.
@@ -308,9 +322,15 @@ For a first cable check, a trained operator must first shut the laser down local
 
 Review the exact revision before `approve_revision`. Each simulated exposure is limited to one scan at its reviewed position. The journal records the simulated settings and final state with the synthetic spectrum. Use `read_spectrum` for the result.
 
-**Hardware mode blocks the entire request before reserving equipment if it includes laser control.** The [Avantes manual, §5.1](https://www.avantes.com/content/uploads/2022/02/021023-785nm-Integrated-Raman-Probe-Operation-Manual.pdf#page=10) covers USB control through the LCU graphical application. Physical integration still needs a verified controller interface, interlock feedback and an independent emission cutoff. `preview_spectrum` operates the detector only. `stop_spectrum` cannot switch off a physical laser.
+For a stationary **simulation** with several power levels, use `preview_lcu_sequence(powers_pct=[10, 30, 20], integration_ms=100, averages=2)`. Review and approve the whole list once. Each reading ends with simulated emission off. An optional `stop_at_counts` ends the sequence early when the peak reaches the target. Use `stop_lcu_sequence(run_id, revision)` to stop that simulation. See the [LCU guide](lab_runtime/raman-focus.md#review-an-lcu-sequence-in-simulation) for the record format and hardware limits.
+
+To test a broken USB connection in simulation, add `simulate_usb_loss_at_scan=2` to that preview. If reached, the interrupted scan and all later scans are skipped. The report retains completed readings and marks the beam state unknown.
+
+**Hardware mode blocks the entire request before reserving equipment if it includes laser control.** The [Avantes manual, §5.1](https://www.avantes.com/content/uploads/2022/02/021023-785nm-Integrated-Raman-Probe-Operation-Manual.pdf#page=10) covers the LCU graphical application. The legacy IPS source shows that the last setting can persist after communication loss while the controller remains powered. Its heartbeat cannot verify emission or interlock state. The service has no verified independent cutoff or beam-off feedback. `preview_spectrum` operates the detector only. `stop_spectrum` cannot switch off a physical laser.
 
 ### Find the best measured Z for each Raman target
+
+Use `calibrate_raman_z` and `estimate_raman_z` for a local stereo starting estimate. Supply the verified absolute printer Z when available. `plan_raman_focus` evaluates one object’s saved readings and recommends only individually cleared heights. `rehearse_raman_autofocus` plots the adaptive search in simulation. See the [measurement workflow](lab_runtime/raman-focus.md#compare-supervised-measurements).
 
 `preview_raman_focus` rehearses a complete automatic sweep with one approval in **simulation**. Physical sweeps are blocked before reservation or movement. No manual laser operation or detector-only scan is substituted. The [IPS integrated probe page](https://ipslasers.com/integrated-raman-probe/) does not supply an LCU download. The HPU software offered for other IPS modules has no verified compatibility with this controller.
 

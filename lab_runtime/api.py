@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from . import avasoft_files
 from .hardware import avasoft, laser
+from .lcu_sequence import LcuSequence, Power
 from .camera_targets import CaptureID, DropletRims, GlassCorners, measure_saved_targets
 from .connections import PROBES, Instrument, Language, Task, connection_report, explain_blockers, inventory_report, readiness
 from .cycle import CycleSpeeds, CycleSteps, DropletRecipe, DropletSettings, LaserExposure, SpectrumSettings, XY, XYZ, ordered_moves
@@ -38,7 +39,7 @@ from .manual_motion import HOME_XYZ, ToolName, ToolTarget, parse_manual_motion
 from .manual_pump import incomplete_pump_command, pump_command
 from .runner import CYCLE_PROTOCOLS, TERMINAL, can_delete_chat, commissioned_channel, reserves_equipment
 from .science import compact
-from . import printer_only, shortcuts
+from . import motion_review, printer_only, shortcuts
 from . import raman_focus, raman_sop
 from .spectra import plot as spectrum_plot
 
@@ -523,12 +524,15 @@ class Service:
         }
 
 
-def spectrum_review_text(settings, language):
+def spectrum_review_text(settings, language, lcu_sequence=None):
     hy = language == "hy"
     details = (f"AvaSpec {settings.get('serial', '?')} · {settings['integration_ms']:g} ms"
                f" × {settings['averages']} {'միջինացում' if hy else 'averages'}")
     if "excitation_nm" in settings:
         details += f" · {'Գրգռում' if hy else 'Excitation'} {settings['excitation_nm']:g} nm"
+    if lcu_sequence is not None:
+        sequence = LcuSequence.model_validate(lcu_sequence)
+        return f"{details} · {settings['laser']['controller_id']}\n" + sequence.review(settings, language)
     if exposure := settings.get("laser"):
         duration = settings["integration_ms"] * settings["averages"]
         action = "Լազերի սիմուլյացիա" if hy else "SIMULATED LASER"
@@ -666,7 +670,7 @@ def review_details(run):
             result["review"] += f"\n{label} · {recipe['material']} · {recipe['power_pct']}% · {recipe['seconds']:g} s"
     elif plan.get("purpose") == "spectrum":
         title = "Գրանցում ընթացիկ դիրքում" if language == "hy" else "Measure at current position without moving"
-        result["review"] = title + "\n" + spectrum_review_text(plan["settings"], language)
+        result["review"] = title + "\n" + spectrum_review_text(plan["settings"], language, plan.get("lcu_sequence"))
         if plan.get("laser_pose"):
             xyz = " / ".join(f"{v:g}" for v in plan["laser_pose"]["capture_pose"])
             result["review"] += f"\nPrinter XYZ (mm) {xyz}"
@@ -684,6 +688,14 @@ def review_details(run):
     if plan.get("raman_sop"):
         result["raman_sop"] = plan["raman_sop"]
         result["review"] += "\n" + raman_sop.review(plan, language)
+    if motion_review.required(plan, run.get("mode")):
+        result["laser_off_required"] = True
+        result["laser_off_check"] = motion_review.prompt(language)
+        if (run.get("motion_review_nonce") and run.get("status") == "awaiting_approval"
+                and run.get("approved_revision") == run["revision"]):
+            result["laser_off_check"] = motion_review.resume_note(run) + "\n" + result["laser_off_check"]
+        if result.get("review"):
+            result["review"] = result["laser_off_check"] + "\n" + result["review"]
     return result
 
 
@@ -692,18 +704,33 @@ def experiment_server(service):
         "For routine requests call the matching tool directly. No general status call, shell or restart first. "
         "Only use existing lab tools. Never edit, install, restart or reconfigure the lab to operate it. "
         "Use preview_circle for circles and preview_waypoints for other continuous paths. Set continuous=false for distinct stops. Never split points into separate approvals. "
+        "For physical travel use approve_revision once. Its form collects local laser-off confirmation for the entire route. "
+        "Never infer emission from a port or a previous check. If resume returns awaiting_approval, review the remaining route first. "
         "For explicit printer-only travel or requests to leave the pumps unused, set without_nano=true. "
         "Nano USB can stay connected. Pump motor power must be disconnected. If blocked, report the blocker. "
         "camera_view shows raw photos, live_camera_view links the viewer, quick_status checks equipment. "
         "Use calibrate_cameras only for explicit A-D recalibration. Check the proposed fit before saving. "
         "Use read_laser_controller_id for passive USB and nameplate lookup. Never claim a label is firmware readback. "
-        "Use laser_status for USB evidence. Laser exposures are simulation only. Never substitute a detector scan for a blocked laser request. "
+        "Use lcu_status for IPS files and passive USB evidence. Open the GUI only on explicit operator request. "
+        "Use lcu_visa_status for discovery. Only on explicit request use connect_lcu (read_lcu_visa for COM10 only) for one "
+        "operator-confirmed, power-isolated receive test. Never infer controller identity or beam state from bytes. "
+        "Never set voltage, automate a GUI toggle or treat Laser Online as emission feedback. "
+        "Use simulate_lcu_signals for virtual panel observations or simulate_lcu_capture for a saved comparison. "
+        "Both are offline only. Never transmit captured bytes. "
+        "Use rehearse_lcu_controls for explicit offline on/off and power rehearsals only. "
+        "For simulated LCU scans use preview_lcu_sequence and approve the entire sequence once. "
+        "stop_lcu_sequence only stops that simulation. Physical shutdown must be verified locally. "
+        "Laser exposures are simulation only. Never substitute a detector scan for a blocked laser request. "
         "For every 785 nm measurement follow get_raman_sop in order. Confirm setup and fitted lens, never infer Z. "
         "Use preview_spectrum with raman.role=dark, inspect the recorded dark_check, then raman.role=sample "
         "with the matching dark_run_id. Keep laser emission off while waiting and throughout all movement. "
         "Only a trained local operator manages illumination. Confirm it is off via finish_raman_measurement after a hardware sample. "
         "Raw detector and cycle spectra cannot stand in for illuminated samples or shielded darks. "
-        "Use preview_raman_focus for automated Z sweeps with operator-verified absolute heights. "
+        "Use calibrate_raman_z for measured stereo references. estimate_raman_z is advisory only. "
+        "Use plan_raman_focus separately for each object. Never turn a lens gap into printer Z. "
+        "Ask the operator for starting relative power and any permitted alternatives for each adaptive search. "
+        "Never infer power from bytes, slider indices or requests. Record observed_power_pct separately at closeout. "
+        "Use rehearse_raman_autofocus for offline searches, preview_raman_focus for reviewed simulated sweeps. "
         "Read the result with read_raman_focus. Use compare_raman_focus for existing scans at one location. "
         "preview_home combines optional raw views, saved mesh unload and home. "
         "Request only missing settings for this run. Show the review and use approve_revision once for execution."
@@ -1087,11 +1114,13 @@ def experiment_server(service):
         run_id: str, revision: int, ctx: Context,
         wait_seconds: Annotated[int, Field(strict=True, ge=0, le=20)] = 0,
     ) -> dict | InputRequiredResult:
-        """Request operator approval of one displayed revision. Optionally wait up to 20s for a compact result."""
+        """Review one revision. Physical motion requires local laser-off confirmation in the same form.
+        Optionally wait up to 20s for a compact result."""
         run = service.runner.store.get(run_id)
         if run["status"] != "awaiting_approval" or run["revision"] != revision:
             raise ValueError("Open the current plan and approve its exact revision.")
         accepted = False
+        motion_confirmation = None
         if run["mode"] == "hardware":
             plan = run["plan"]
             if plan.get("blockers"):
@@ -1113,17 +1142,26 @@ def experiment_server(service):
                 )
                 if key in plan
             }
-            title = ("Confirm pump power is disconnected and approve this exact revision"
-                     if plan.get("printer_only") else "Approve this exact revision")
+            hy = run["language"] == "hy"
+            title = "Հաստատում եմ հենց այս տարբերակը" if hy else "Approve this exact revision"
+            if plan.get("printer_only"):
+                title = ("Հաստատում եմ, որ պոմպերի սնուցումն անջատված է, և հաստատում եմ այս տարբերակը" if hy else
+                         "Confirm pump power is disconnected and approve this exact revision")
             if plan.get("raman_sop"):
                 title = ("Հաստատում եմ Ռամանի նշված ստուգումներն ու այս տարբերակը" if run["language"] == "hy" else
                          "I confirm the listed Raman checks and approve this exact revision")
-            question = (
-                f"Approve physical experiment {run_id}, revision {revision}?\n"
-                + (review_details(run).get("review") or json.dumps(preview, ensure_ascii=False))
-            )
+            details = review_details(run)
+            review = details.get("review") or json.dumps(preview, ensure_ascii=False)
+            motion_form = None
+            key = f"approve_{run_id}_{revision}"
+            if details.get("laser_off_required"):
+                key = motion_review.request_key(run, service.runner.motion_session)
+                motion_form = motion_review.form(run["language"], title)
+                if not details.get("review"):
+                    review = details["laser_off_check"] + "\n" + review
+            question = ((f"Հաստատե՞լ ֆիզիկական փորձը {run_id}, տարբերակ {revision}։" if hy else
+                         f"Approve physical experiment {run_id}, revision {revision}?") + "\n" + review)
             if ctx._is_modern_protocol():
-                key = f"approve_{run_id}_{revision}"
                 response = (ctx.input_responses or {}).get(key)
                 if response is None:
                     return InputRequiredResult(
@@ -1131,7 +1169,7 @@ def experiment_server(service):
                             key: ElicitRequest(
                                 params=ElicitRequestFormParams(
                                     message=question,
-                                    requested_schema={
+                                    requested_schema=motion_form.model_json_schema() if motion_form else {
                                         "type": "object",
                                         "properties": {
                                             "value": {
@@ -1149,16 +1187,19 @@ def experiment_server(service):
                     isinstance(response, ElicitResult)
                     and response.action == "accept"
                     and (response.content or {}).get("value") is True
+                    and (not motion_form or response.content.get("laser_off") is True)
                 )
             else:
                 try:
-                    reply = await ctx.elicit(
-                        question,
-                        response_type=bool,
-                        response_title=title,
-                    )
+                    if motion_form:
+                        reply = await ctx.elicit(question, response_type=motion_form)
+                        accepted = (reply.action == "accept" and reply.data.laser_off is True
+                                    and reply.data.value is True)
+                    else:
+                        reply = await ctx.elicit(question, response_type=bool, response_title=title)
+                        accepted = reply.action == "accept" and reply.data is True
                 except Exception:
-                    if service.mcp_only:
+                    if service.mcp_only or motion_form:
                         return {"approval_required": True, "revision": revision, "run_id": run_id,
                                 "message": "No approval received. Retry approve_revision in a Codex chat "
                                            "that supports MCP elicitation. The run has not started."}
@@ -1168,13 +1209,15 @@ def experiment_server(service):
                         "review_path": f"/?run={run_id}",
                         "message": "Open this experiment in the local website to review and approve the physical plan.",
                     }
-                accepted = reply.action == "accept" and reply.data is True
             if not accepted:
                 return {"approved": False, "revision": revision}
+            if motion_form:
+                motion_confirmation = key
         result = {"run": await asyncio.to_thread(
             service.runner.control, "approve", run_id, revision=revision,
             isolation_confirmed=run["mode"] == "hardware" and run["plan"].get("printer_only") is True and accepted,
             raman_confirmed=run["mode"] == "hardware" and bool(run["plan"].get("raman_sop")) and accepted,
+            motion_confirmation=motion_confirmation,
         )}
         if wait_seconds:
             return await asyncio.to_thread(shortcuts.run_status, service.runner, run_id, wait_seconds)
@@ -1207,12 +1250,59 @@ def experiment_server(service):
         """Request a new travel-height inspection route to the measured center. Requires a new approval."""
         return service.act(Command(action="retarget", run_id=run_id))
 
+    async def confirm_shutdown(ctx, key, message, *, ask_power=False):
+        title = "I verified emission off locally and confirm this observation"
+        if ctx._is_modern_protocol():
+            reply = (ctx.input_responses or {}).get(key)
+            if reply is None:
+                schema = {"type": "object", "properties": {"value": {"type": "boolean", "title": title}},
+                          "required": ["value"]}
+                if ask_power:
+                    schema = raman_sop.PowerCloseout.model_json_schema()
+                return InputRequiredResult(input_requests={key: ElicitRequest(params=ElicitRequestFormParams(
+                    message=message, requested_schema=schema))})
+            accepted = (isinstance(reply, ElicitResult) and reply.action == "accept"
+                        and (reply.content or {}).get("value") is True)
+            if accepted and ask_power:
+                return raman_sop.PowerCloseout.model_validate(reply.content)
+        else:
+            try:
+                if ask_power:
+                    reply = await ctx.elicit(message, response_type=raman_sop.PowerCloseout)
+                    if reply.action == "accept" and reply.data.value is True:
+                        return reply.data
+                    accepted = False
+                else:
+                    reply = await ctx.elicit(message, response_type=bool, response_title=title)
+                    accepted = reply.action == "accept" and reply.data is True
+            except Exception:
+                accepted = False
+        if not accepted:
+            return {"recorded": False, "message": "No operator check received. The lab remains reserved."}
+        return None
+
     @mcp.tool
-    def reconcile_interruption(run_id: str, operator_observation: str) -> dict:
-        """Close an uncertain run after an operator inspects the hardware; never repeats a physical action."""
-        return service.act(
-            Command(action="reconcile", run_id=run_id, answer=operator_observation)
-        )
+    async def reconcile_interruption(run_id: str, operator_observation: str, ctx: Context) -> dict | InputRequiredResult:
+        """Close an uncertain run after local inspection. Interrupted Raman samples need a beam-off check.
+        Never repeats a physical action or switches off a laser."""
+        cmd = Command(action="reconcile", run_id=run_id, answer=operator_observation)
+        runner = service.runner
+        run = runner.store.get(run_id)
+        if not raman_sop.needs_shutdown_check(run) or not run.get("uncertain"):
+            return service.act(cmd)
+        if run.get("ticket") or not operator_observation.strip():
+            raise ValueError("Wait for the device call to finish, then record the operator's observation.")
+        revision = run["revision"]
+        digest = hashlib.sha256(operator_observation.encode()).hexdigest()
+        message = (f"Interrupted Raman sample {run_id}, revision {revision}. "
+                   "Confirm emission is off now and the Laser ON indicator is unlit. "
+                   "Software cannot verify or disable emission. This releases the lab without retrying the scan. "
+                   f"Operator observation — {operator_observation[:1000]}")
+        pending = await confirm_shutdown(ctx, f"raman_interrupted_{run_id}_{revision}_{digest}", message)
+        if pending is not None:
+            return pending
+        return {"run": runner.control("reconcile", run_id, answer=operator_observation,
+                                      revision=revision, shutdown_confirmed=True)}
 
     @mcp.tool
     def capture_registered_pair() -> dict:
@@ -1415,44 +1505,48 @@ def experiment_server(service):
     @mcp.tool(title="Record the local Raman operator's shutdown check")
     async def finish_raman_measurement(run_id: CaptureID, revision: Annotated[int, Field(strict=True, ge=1)],
                                        illumination: Literal["observed", "absent", "unknown"],
-                                       end_session: StrictBool, ctx: Context) -> dict | InputRequiredResult:
+                                       end_session: StrictBool, ctx: Context,
+                                       observed_power_pct: Power | None = None) -> dict | InputRequiredResult:
         """Record the operator's actual observation after a stationary hardware sample. Never operates equipment.
+        For a percentage-based run omit observed_power_pct to ask in the same form. Do not copy the request.
         Confirm emission off before releasing the lab. Set end_session=true only after full local shutdown."""
         runner = service.runner
         run = runner.store.get(run_id)
         sid = raman_sop.pending_closeout(run, revision)
-        key = f"raman_off_{run_id}_{revision}_{sid}_{illumination}_{int(end_session)}"
-        title = "I verified emission off locally and confirm this observation"
+        requested = (run["plan"]["raman_sop"].get("focus_point") or {}).get("requested_power_pct")
+        if observed_power_pct is not None and (requested is None or illumination != "observed"):
+            raise ValueError("Only report relative power for an observed percentage-based measurement.")
+        key = f"raman_off_{run_id}_{revision}_{sid}_{illumination}_{int(end_session)}_{observed_power_pct}"
         message = (f"Raman {run_id}, revision {revision}, spectrum {sid}. Reported illumination during scan "
                    f"was {illumination}. Confirm emission is off now and the Laser ON indicator is unlit. "
                    "The MCP cannot verify or disable the laser. ")
+        ask_power = requested is not None and illumination == "observed" and observed_power_pct is None
+        if ask_power:
+            message += (f"Requested relative setting {requested}%. Enter only the actual observed percentage. "
+                        "An unknown or different setting excludes the spectrum from adaptive focus. ")
+        elif requested is not None:
+            actual = f"{observed_power_pct}%" if observed_power_pct is not None else "unknown"
+            message += f"Requested relative setting {requested}%. Confirm your observed setting was {actual}. "
+            if requested != observed_power_pct:
+                message += "This spectrum will be excluded from adaptive focus. "
         message += ("Session ending. Confirm key off and secured, detector off and AvaSoft closed if used."
                     if end_session else "Session continuing. Keep emission off during handling and motion.")
-        if ctx._is_modern_protocol():
-            reply = (ctx.input_responses or {}).get(key)
-            if reply is None:
-                schema = {"type": "object", "properties": {"value": {"type": "boolean", "title": title}},
-                          "required": ["value"]}
-                return InputRequiredResult(input_requests={key: ElicitRequest(params=ElicitRequestFormParams(
-                    message=message, requested_schema=schema))})
-            accepted = (isinstance(reply, ElicitResult) and reply.action == "accept"
-                        and (reply.content or {}).get("value") is True)
-        else:
-            try:
-                reply = await ctx.elicit(message, response_type=bool, response_title=title)
-                accepted = reply.action == "accept" and reply.data is True
-            except Exception:
-                accepted = False
-        if not accepted:
-            return {"recorded": False, "message": "No operator check received. The lab remains reserved."}
-        return raman_sop.finish(runner, run_id, revision, sid, illumination, end_session)
+        pending = await confirm_shutdown(ctx, key, message, ask_power=ask_power)
+        if isinstance(pending, raman_sop.PowerCloseout):
+            observed_power_pct = int(pending.observed_power_pct) if pending.observed_power_pct else None
+        elif pending is not None:
+            return pending
+        return raman_sop.finish(runner, run_id, revision, sid, illumination, end_session, observed_power_pct)
 
-    def stationary_spectrum(settings, language, raman=None):
+    def stationary_spectrum(settings, language, raman=None, *, lcu_sequence=None):
         runner = service.runner
         goal = "Գրանցել սպեկտրը" if language == "hy" else "Record a stationary detector spectrum"
         if raman:
             goal += f" · Raman 785 nm · {raman.role}"
-        created = runner.create(goal, language, protocol="spectrum", spectrum_settings=settings, raman=raman)
+        if lcu_sequence is not None:
+            goal += " · " + ("LCU սիմուլյացիա" if language == "hy" else "LCU simulation")
+        created = runner.create(goal, language, protocol="spectrum", spectrum_settings=settings,
+                                raman=raman, lcu_sequence=lcu_sequence)
         runner.tick(initial_run=created["id"])
         run = runner.store.snapshot(created["id"])
         return {"run": run, **review_details(run)}
@@ -1484,6 +1578,8 @@ def experiment_server(service):
         """Preview a stationary detector measurement. Follow get_raman_sop for 785 nm.
         Set raman={role: dark, holder: stage or cuvette, working_distance_mm: 4.5 or 9} for three
         settling scans and a shielded dark. For role=sample supply the same setup and dark_run_id.
+        For supervised focus include raman.focus_point with name, target_xy, z_mm and either requested_power_pct
+        or a raw lcu_slider index. The stage must already be at that pose. No laser setting is sent.
         Omit raman for a raw laser-off background only. No motion, pumps or laser control.
         Confirm integration (ms) and averages, up to 60 s per reading. Choose serial if needed.
         Review and approve this revision once, then read_spectrum. excitation_nm only sets the shift axis."""
@@ -1521,6 +1617,10 @@ def experiment_server(service):
     register_operator_tools(mcp, service, start_with_settings, brief_preview, image_result, text_result)
     from .focus_tools import register_focus_tools
     register_focus_tools(mcp, service, start_with_settings, brief_preview)
+    from .lcu_tools import register_lcu_tools
+    from .raman_search_tools import register_search_tools
+    register_lcu_tools(mcp, service, stationary_spectrum)
+    register_search_tools(mcp, service)
     return mcp
 
 

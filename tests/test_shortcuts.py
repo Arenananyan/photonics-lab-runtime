@@ -129,7 +129,7 @@ class ShortcutTests(unittest.TestCase):
         prompts = []
         async def respond(message, *args, **kwargs):
             prompts.append(message)
-            return {"value": len(prompts) == 2}
+            return {"laser_off": len(prompts) == 2, "value": True}
 
         async def check():
             async with Client(self.mcp, elicitation_handler=respond) as c:
@@ -207,7 +207,7 @@ class ShortcutTests(unittest.TestCase):
 
         async def accept(message, *args, **kwargs):
             prompts.append(message)
-            return {"value": True}
+            return {"laser_off": True, "value": True}
 
         async def check():
             async with Client(self.mcp, elicitation_handler=accept) as c:
@@ -270,7 +270,7 @@ class ShortcutTests(unittest.TestCase):
         questions = []
         async def accept(message, *args, **kwargs):
             questions.append(message)
-            return {"value": True}
+            return {"laser_off": True, "value": True}
         async def check():
             async with Client(self.mcp, elicitation_handler=accept) as c:
                 for name, extra, end in (("preview_jog", {"dz": 10}, [110,110,15]),

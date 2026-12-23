@@ -39,6 +39,8 @@ class PrinterOnlyTests(unittest.TestCase):
         devices = Devices("hardware", self.root)
         self.addCleanup(devices.close)
         devices.printer = self.sim.printer
+        # These private device unit tests supply the approval check normally owned by Runner.
+        devices.motion_ticket_valid = lambda *_: True
         return devices
 
     def preview(self, devices, purpose="custom_cycle", **options):

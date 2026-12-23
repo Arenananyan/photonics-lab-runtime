@@ -57,7 +57,10 @@ class DeviceTransitions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PRINTER_ALLOW_MOTION"):
                 self.motion("approach", plan)
             os.environ["PRINTER_ALLOW_MOTION"] = "1"
-            self.motion("approach", plan)
+            with self.assertRaisesRegex(ValueError, "laser-off confirmation"):
+                self.motion("approach", plan)
+            with patch.object(self.d, "motion_ticket_valid", return_value=True):
+                self.motion("approach", plan)
             idle.assert_called_once_with()
             with self.assertRaisesRegex(ValueError, "LAB_ALLOW_DISPENSE"):
                 self.d.call("dispense", {"plan": plan, **self.d.call("permit", {})})

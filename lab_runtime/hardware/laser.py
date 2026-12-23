@@ -14,8 +14,9 @@ from serial.tools import list_ports
 
 SIM_CONTROLLER = "SIM-LCU-785"
 UNAVAILABLE = (
-    "Physical laser control is unavailable. A USB adapter does not verify the laser. "
-    "The controller needs a verified vendor interface, interlock and independent shutoff."
+    "Physical laser control is unavailable. The IPS controller can retain its last output after communication loss. "
+    "Beam-off and interlock feedback are unavailable and independent shutoff is unverified. "
+    "Use lcu_status to inspect the missing checks. Software stop cannot switch off this laser."
 )
 
 PortName = Annotated[str, Field(strict=True, min_length=1, max_length=256, pattern=r"^[^\u0000-\u001f\u007f-\u009f]+$")]

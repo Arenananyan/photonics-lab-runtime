@@ -724,13 +724,17 @@ class RuntimeTests(unittest.TestCase):
 
         async def verify():
             async def decline(*args):
-                return {"value": False}
+                return {"value": False, "laser_off": True}
+
+            async def unconfirmed(*args):
+                return {"value": True, "laser_off": False}
 
             async def accept(*args):
-                return {"value": True}
+                return {"value": True, "laser_off": True}
 
             for handler, expected in (
                 (decline, "awaiting_approval"),
+                (unconfirmed, "awaiting_approval"),
                 (accept, "running"),
             ):
                 async with Client(

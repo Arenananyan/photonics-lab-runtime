@@ -8,13 +8,40 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from . import spectra
-from .cycle import Step
+from .cycle import Step, XY
+from .hardware.lcu import feedback_limits
+from .lcu_sequence import LcuSequence, Power, next_leg
+from .raman_focus import Height, Label
 
 _GUIDE = json.loads(Path(__file__).with_name("raman_785.json").read_text(encoding="utf-8"))
 VERSION = _GUIDE["version"]
 DIGEST = hashlib.sha256(json.dumps(_GUIDE, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 ORDER = [item["id"] for item in _GUIDE["steps"]]
 SETTLING_SCANS = 3  # Lab SOP §5 says several. Show the exact count before any acquisition.
+
+
+class PowerCloseout(Step):
+    """A blank setting preserves the observation but excludes it from automatic comparison."""
+    value: bool = Field(title="I verified emission off locally and confirm this observation")
+    observed_power_pct: str = Field(default="", title="Observed relative setting (%) during scan, blank if unknown",
+                                    max_length=3, pattern=r"^(?:[1-9][0-9]|100)?$")
+
+
+class FocusPoint(Step):
+    """One locally supervised stationary measurement. All fields are evidence, never control inputs."""
+
+    name: Label
+    target_xy: XY = Field(description="Object XY on the bed in mm, before the Raman tool offset.")
+    z_mm: Height = Field(description="Verified absolute printer Z at this point in mm, never lens spacing.")
+    lcu_slider: int | None = Field(default=None, ge=25, le=255, description="Operator-reported raw slider index.")
+    requested_power_pct: Power | None = Field(
+        default=None, description="Operator-selected relative power for review. Never a device command or readback.")
+
+    @model_validator(mode="after")
+    def one_power_unit(self):
+        if (self.lcu_slider is None) == (self.requested_power_pct is None):
+            raise ValueError("Specify either a raw lcu_slider reading or requested_power_pct. Never convert between them.")
+        return self
 
 
 class RamanRequest(Step):
@@ -25,11 +52,14 @@ class RamanRequest(Step):
     working_distance_mm: Literal[4.5, 9] = Field(description="Fitted lens working distance, never printer Z.")
     dark_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$",
                                    description="For a sample, the exact reviewed, shielded dark run from this setup.")
+    focus_point: FocusPoint | None = None
 
     @model_validator(mode="after")
     def check_reference(self):
         if (self.role == "sample") != (self.dark_run_id is not None):
             raise ValueError("Only a sample requires a dark_run_id. Preview a shielded dark first.")
+        if self.focus_point and (self.role != "sample" or self.holder != "stage"):
+            raise ValueError("Only a stationary stage sample can record a focus point.")
         return self
 
 
@@ -37,6 +67,20 @@ def procedure(language="en"):
     return {
         "version": VERSION, "sha256": DIGEST, "nominal_excitation_nm": 785,
         "hardware_laser_control": False, "emission_readback": False,
+        "lcu": {"check": "lcu_status", "reference": "IPS LCU Operations Manual, pp. 3-5, 7-8 and IPS Probe LCU source",
+                **feedback_limits(),
+                "usb_loss": "The last output can persist while the controller remains powered. "
+                            "USB loss, silence and a heartbeat cannot establish beam-off for movement.",
+                "visa": "lcu_visa_status follows the saved USB adapter. connect_lcu is a separate power-isolated "
+                        "receive diagnostic. Never use it to verify emission, power or interlocks.",
+                "simulation": "preview_lcu_sequence → approve_revision → run_status. "
+                              "stop_lcu_sequence cancels only that simulation.",
+                "operator": "Laser Online reports communication only. A slider reading is neither voltage "
+                            "nor measured optical power. Only the trained operator manages illumination.",
+                "focus": "Use plan_raman_focus separately per object. Ask for starting power and allowed alternatives. "
+                         "Use requested_power_pct for an operator-selected percent or lcu_slider for a raw reading. "
+                         "Report the actual relative setting separately with finish_raman_measurement. "
+                         "A camera estimate never authorizes travel."},
         "sources": _GUIDE["sources"],
         "steps": [{"number": i, "id": item["id"], "owner": item["owner"],
                    "instruction": item[language], "sources": item["refs"]}
@@ -144,6 +188,14 @@ def reference(runner, setup, settings):
     return bound, columns
 
 
+def needs_shutdown_check(run):
+    """An interrupted supervised sample can have no spectrum ID to close out."""
+    sop = (run.get("plan") or {}).get("raman_sop") or {}
+    return (run.get("mode") == "hardware" and run.get("protocol") == "spectrum" and sop.get("role") == "sample"
+            and run.get("approved_revision") is not None and not run.get("raman_closeout")
+            and not run.get("raman_interruption_closeout"))
+
+
 def pending_closeout(run, revision):
     if (run.get("stage") != "raman_closeout" or run["status"] != "question" or run["mode"] != "hardware"
             or run.get("ticket") or run.get("uncertain") or run["approved_revision"] != revision
@@ -153,7 +205,7 @@ def pending_closeout(run, revision):
     return run["observations"][-1]["spectrum_id"]
 
 
-def finish(runner, rid, revision, spectrum_id, illumination, end_session):
+def finish(runner, rid, revision, spectrum_id, illumination, end_session, observed_power_pct=None):
     """Record the local operator's report only. This path cannot dispatch a device action."""
     with runner.store.tx():
         run = runner.store.get(rid)
@@ -162,6 +214,15 @@ def finish(runner, rid, revision, spectrum_id, illumination, end_session):
         report = {"revision": revision, "spectrum_id": spectrum_id, "at": runner.clock(),
                   "operator_reports_emission_off": True, "illumination_during_scan": illumination,
                   "end_session": end_session, "emission_readback": False}
+        point = run["plan"]["raman_sop"].get("focus_point") or {}
+        requested = point.get("requested_power_pct")
+        if observed_power_pct is not None and (requested is None or illumination != "observed"
+                                               or type(observed_power_pct) is not int
+                                               or not 10 <= observed_power_pct <= 100):
+            raise ValueError("Only report a verified relative setting for an observed percentage-based sample.")
+        if requested is not None:
+            report.update(requested_power_pct=requested, observed_power_pct=observed_power_pct,
+                          power_readback=False, power_confirmed=observed_power_pct == requested)
         if end_session:
             dark = runner.store.get(run["plan"]["raman_sop"]["dark_run_id"])
             dark["raman_session_ended"] = {"sample_run_id": rid, "at": report["at"]}
@@ -170,6 +231,8 @@ def finish(runner, rid, revision, spectrum_id, illumination, end_session):
         run["report"]["operator_report"] = report
         if illumination != "observed":
             run["report"]["summary"] = "Detector data only. Sample illumination was absent or unconfirmed."
+        elif report.get("power_confirmed") is False:
+            run["report"]["summary"] = "Recorded spectrum. Power missing or different from review. Exclude from focus search."
         runner.save(run, "raman_operator_closeout", report)
     return progress(run)
 
@@ -194,6 +257,13 @@ def check_before_run(runner, run):
     plan = run.get("plan") or {}
     check_version(plan)
     sop = plan.get("raman_sop") or {}
+    if "lcu_sequence" in run or "lcu_sequence" in plan:
+        if (run["mode"] != "simulation" or plan.get("mode") != "simulation"
+                or run["protocol"] != "spectrum" or sop.get("role") != "simulation"
+                or plan.get("lcu_sequence") != run.get("lcu_sequence") or "lcu_sequence" not in plan):
+            raise ValueError("LCU sequences require their original stationary simulation preview.")
+        LcuSequence.bind(runner.mode, plan["settings"], plan["lcu_sequence"])
+        next_leg(run)
     if sop.get("role") == "sample":
         reference(runner, sop, plan["settings"])
 
@@ -227,6 +297,17 @@ def review(plan, language):
         )
     elif role == "sample":
         lines.append(f"Dark {sop['dark_run_id']} · {sop['reference']['spectrum_id']}")
+        if point := sop.get("focus_point"):
+            xyz = plan["laser_pose"]["capture_pose"]
+            if point.get("requested_power_pct") is not None:
+                pct = point["requested_power_pct"]
+                power = (f"Ընտրված հզորությունը՝ {pct}%։ Հաստատեք փաստացի արժեքը չափումից հետո։ Լազերին հրաման չի ուղարկվում։"
+                         if hy else f"Requested relative power {pct}%. Confirm the actual setting after the scan. "
+                                    "No movement or laser command.")
+            else:
+                power = f"LCU {point['lcu_slider']} " + ("օպերատորի հաղորդած դիրք, առանց կառավարման" if hy else
+                         "operator-reported slider position only. No movement or laser command.")
+            lines.append(f"{point['name']} · bed XY {point['target_xy']} · printer XYZ {xyz} mm · {power}")
         lines.append(
             "Հաստատեք մութ ֆոնի ստուգումը, անփոփոխ պայմանները, ֆոկուսը կամ փակ կյուվետապահը և տեղում հսկողությունը։ "
             "Սպասելիս ճառագայթումն անջատված է։ Մեկ անշարժ գրանցում → անջատել ճառագայթումը → ստուգել և պահել տվյալները։" if hy else
@@ -279,11 +360,16 @@ def progress(run):
     if scans:
         last = scans[-1]
         result["last"] = {k: last[k] for k in ("spectrum_id", "saturated_pixels", "quality", "message",
-                                               "dark_check", "dark_run_id", "corrected") if k in last}
+                                               "dark_check", "dark_run_id", "corrected", "focus_point") if k in last}
     if sop["role"] == "sample" and run["mode"] == "hardware":
         result["illumination_during_scan"] = (run.get("raman_closeout") or {}).get(
             "illumination_during_scan", "unconfirmed")
-    if run.get("uncertain") or run["status"] in ("blocked", "stopped"):
+    if run.get("raman_interruption_closeout"):
+        result["interruption_closeout"] = run["raman_interruption_closeout"]
+        next_action = "Interrupted scan closed after the operator verified emission off. No spectrum eligible for focus."
+    elif run.get("uncertain") and needs_shutdown_check(run):
+        next_action = "Verify emission off locally. Use reconcile_interruption to confirm shutdown before release."
+    elif run.get("uncertain") or run["status"] in ("blocked", "stopped"):
         next_action = "Stop. Verify local emission off and inspect the setup. Do not automatically retry."
     elif run.get("stage") == "raman_closeout" and run["status"] == "question":
         next_action = "Verify emission off locally now. Review saved data and record the outcome using finish_raman_measurement."

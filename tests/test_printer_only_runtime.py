@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from fastmcp import Client
 
+from lab_runtime import motion_review
 from lab_runtime.api import Command, Service, experiment_server
 from lab_runtime.device_mcp import DeviceClient
 from lab_runtime.devices import _project
@@ -55,7 +56,8 @@ class IsolatedRuntimeTests(unittest.TestCase):
             self.runner.control("approve", rid, revision=1)
         self.runner.control("refresh_motion", rid)
         self.runner.tick()
-        self.runner.control("approve", rid, revision=2)
+        confirmation = motion_review.request_key(self.runner.store.get(rid), self.runner.motion_session)
+        self.runner.control("approve", rid, revision=2, motion_confirmation=confirmation)
         self.runner.close()
         self.start()
         self.runner.tick()
@@ -76,7 +78,7 @@ class IsolatedRuntimeTests(unittest.TestCase):
 
         async def review(message, *args, **kwargs):
             questions.append(message)
-            return {"value": len(questions) == 2}
+            return {"laser_off": len(questions) == 2, "value": True}
 
         async def exercise():
             async with Client(experiment_server(self.service), elicitation_handler=review) as client:

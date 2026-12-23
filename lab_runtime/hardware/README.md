@@ -1,5 +1,11 @@
 The printer transport, policy and on-printer watchdog are from the lab project's printer-control module and retain its MIT license. The serial framing/acknowledgement helpers and outlet XY data are from its pump-control and profiles modules. The archived outlet data describe offsets only. Supply a separately verified absolute deposition Z for the installed slide and outlet.
 
+### Changing the printer address
+
+For a launcher that passes `--printer-host-file`, edit the named file before starting the service. The Windows lab launcher uses `.lab-data/printer-host.txt`. Put one IPv4 address or hostname on the first line, without a username, port or URL. A stable hostname works across IP changes if the lab PC can resolve it.
+
+To override the file for a launch, set `LAB_PRINTER_HOST` in that launcher’s environment. The file stays unchanged. The service reads the address once at startup so an active run keeps its original destination. If the service is already running, reload it only after the lab is idle, then check `printer_status(refresh=true)`. Launchers without this flag still use their existing `SSH_HOST` or `bench.json` configuration.
+
 ### Printer sign-in on Windows
 
 Install [PuTTY Plink](https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html) on the lab PC. The runtime checks the usual PuTTY installation and the executable search path. For a standalone copy, set `LAB_PLINK_PATH` to the full path of `plink.exe` before starting the service. Set `SSH_HOST` to the printer's IP address or hostname.

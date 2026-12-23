@@ -22,6 +22,8 @@ from .hardware import avasoft, pump
 from . import printer_only, raman_sop, spectra
 from .hardware.creality_status import read_status as creality_status
 from .hardware.laser import Laser
+from .hardware.lcu_visa import LcuVisa
+from .lcu_sequence import LcuSequence
 from .raman_focus import FocusSweep
 from .locking import open_lock
 from .hardware.nano import Nano, capabilities
@@ -253,7 +255,9 @@ class Devices:
         self.fresh = {}
         self.nano = Nano()
         self.laser = Laser(mode, self.data_dir)
+        self.lcu_visa = LcuVisa(self.laser)
         self.laser_ticket_valid = None
+        self.motion_ticket_valid = None
         self.desk_reserved = False
         self.generation = secrets.randbits(40)
         self.printer = None
@@ -499,7 +503,11 @@ class Devices:
                 fields += ("calibration_revision",)
         elif plan["purpose"] == "spectrum":
             fields += ("settings", "blockers")
-            if plan["settings"].get("laser") or "focus_parent" in plan:
+            if "lcu_sequence" in plan:
+                fields += ("lcu_sequence",)
+            if (plan.get("raman_sop") or {}).get("focus_point"):
+                fields += ("laser_pose", "tool_target", "calibration_revision")
+            elif plan["settings"].get("laser") or "focus_parent" in plan:
                 fields += ("laser_pose",)
             if "focus_parent" in plan:
                 fields += ("focus_parent", "focus_leg", "tool_target")
@@ -560,6 +568,10 @@ class Devices:
             return
         if plan["purpose"] == "spectrum":
             Laser.require_supported(self.mode, plan["settings"])
+            if "lcu_sequence" in plan:
+                LcuSequence.bind(self.mode, plan["settings"], plan["lcu_sequence"])
+            if plan["raman_sop"].get("focus_point") and plan["calibration_revision"] != self._raman_offset()[1]:
+                raise ValueError("Raman offset changed. Request a fresh focus point preview.")
             settings, blockers = spectra.resolve_settings(plan["settings"], spectra.instrument_status(self.mode, refresh=True))
             if plan["blockers"] or blockers or settings != plan["settings"]:
                 raise ValueError("The approved detector is unavailable. Refresh the spectrum preview.")
@@ -1093,6 +1105,8 @@ class Devices:
         if not isinstance(args.get("run_id"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", args["run_id"]):
             raise ValueError("Invalid run ID.")
         purpose = args.get("purpose", "footprint")
+        if args.get("lcu_sequence") is not None and purpose != "spectrum":
+            raise ValueError("An LCU sequence is only valid for a stationary simulation.")
         settings = args.get("droplet_settings")
         self._check_printer_session()
         if purpose == "raman_focus":
@@ -1109,6 +1123,11 @@ class Devices:
         speeds = CycleSpeeds.model_validate(args["speeds"]).model_dump() if "speeds" in args else None
         if purpose == "spectrum":
             parent = args.get("focus_plan")
+            sequence = args.get("lcu_sequence")
+            if sequence is not None:
+                if parent is not None or args.get("raman") is not None:
+                    raise ValueError("An LCU sequence must be a standalone stationary simulation.")
+                sequence = LcuSequence.bind(self.mode, args["settings"], sequence)
             if parent is not None:
                 self._validate(parent)
                 if parent["device_run_id"] != args["run_id"] or "focus" not in parent:
@@ -1127,7 +1146,22 @@ class Devices:
             plan = {"purpose": purpose, "mode": self.mode, "device_run_id": args["run_id"],
                     "nonce": secrets.token_hex(12), "routes": [], "dose": None,
                     "settings": settings, "blockers": blockers}
-            if settings.get("laser") or parent is not None:
+            if sequence is not None:
+                plan["lcu_sequence"] = sequence
+            point = (args.get("raman") or {}).get("focus_point")
+            if point:
+                if parent is not None or settings.get("laser"):
+                    raise ValueError("A supervised focus point cannot include a laser command.")
+                offset, revision = self._raman_offset()
+                x, y = point["target_xy"]
+                expected = tool_printer_xyz({"x": x, "y": y, "z": point["z_mm"]}, offset)
+                pose = _state_pose(self._state())
+                if pose["motion_time"] is None:
+                    raise ValueError("A focus measurement requires a printer motion timestamp.")
+                if not same_position(pose["capture_pose"], expected):
+                    raise ValueError("Raman spot is not at the specified XYZ. Review positioning separately.")
+                plan.update(laser_pose=pose, tool_target=[x, y, point["z_mm"]], calibration_revision=revision)
+            elif settings.get("laser") or parent is not None:
                 plan["laser_pose"] = _state_pose(self._state())
             if parent is not None:
                 if not same_position(plan["laser_pose"]["capture_pose"], route["end"]):
@@ -1246,9 +1280,13 @@ class Devices:
         self._authorized(generation)
         self._validate(plan)
         before = None
-        if plan["purpose"] == "spectrum" and leg == "stationary":
+        sequence = None
+        if plan["purpose"] == "spectrum" and (leg == "stationary" or "lcu_sequence" in plan):
             settings = plan["settings"]
-            if settings.get("laser") or "focus_parent" in plan:
+            if "lcu_sequence" in plan:
+                sequence = LcuSequence.model_validate(plan["lcu_sequence"])
+                settings = sequence.reading(settings, leg)
+            if settings.get("laser") or "focus_parent" in plan or plan["raman_sop"].get("focus_point"):
                 before = _state_pose(self._state())
                 expected = plan["laser_pose"]["capture_pose"]
                 if not same_position(before["capture_pose"], expected) or before["motion_time"] != plan["laser_pose"]["motion_time"]:
@@ -1267,6 +1305,9 @@ class Devices:
 
         def check_permit():
             self._authorized(generation)
+            if "lcu_sequence" in plan and (self.laser_ticket_valid is None
+                                           or not self.laser_ticket_valid(plan, leg, generation)):
+                raise ValueError("The current approved LCU ticket is no longer valid.")
 
         if "focus_parent" in plan and not settings.get("laser"):
             raise ValueError("An automated focus scan requires the signed laser settings.")
@@ -1286,13 +1327,21 @@ class Devices:
                 _write_dose_marker(marker, {"leg": leg, "settings": settings})
             except FileExistsError:
                 raise ValueError("This laser exposure has already been submitted.") from None
+            self.laser.require_off(settings)
             with self.laser.exposure(settings, check_permit) as exposure:
+                if self.mode == "simulation" and sequence and sequence.loses_link(leg):
+                    # Lose the link before a reading is saved. Unwinding the in-memory
+                    # simulator must not count as an OFF reply from the modeled device.
+                    return {"synthetic": True, "simulated_usb_loss": True, "settings": settings, "leg": leg}
                 result = spectra.record(self.data_dir, plan["device_run_id"], self.mode, settings, check_permit,
-                                        focus_xyz=plan.get("tool_target"))
+                                        focus_xyz=plan.get("tool_target"), simulate_clipping="lcu_sequence" in plan)
             self.laser.require_off(settings)
             result["laser_exposure"] = exposure
         else:
+            simulated_point = (sop.get("focus_point") or {}) if self.mode == "simulation" else {}
             result = spectra.record(self.data_dir, plan["device_run_id"], self.mode, settings, check_permit,
+                                    focus_xyz=plan.get("tool_target") if self.mode == "simulation" else None,
+                                    simulated_focus_power_pct=simulated_point.get("requested_power_pct"),
                                     settling_scans=sop["settling_scans"])
         result.update(raman_role=sop["role"], raman_sop_version=sop["version"])
         if before is not None:
@@ -1301,6 +1350,11 @@ class Devices:
                     or before["motion_time"] != after["motion_time"]):
                 raise ValueError("Printer pose changed during acquisition.")
             result.update(pose_before=before, pose_after=after)
+            if sop.get("focus_point"):
+                if plan["calibration_revision"] != self._raman_offset()[1]:
+                    raise ValueError("Raman offset changed during acquisition. Verify shutdown locally.")
+                result.update(tool_target=plan["tool_target"], focus_point=sop["focus_point"],
+                              calibration_revision=plan["calibration_revision"])
             if plan["purpose"] == "custom_cycle":
                 result["tool_target"] = route["tool_target"]
         return result
@@ -1362,6 +1416,13 @@ class Devices:
         if plan["purpose"] == "manual_move" and plan["preview_blocker"]:
             raise ValueError("This preview was blocked; prepare a fresh preview before motion.")
         route = next(r for r in plan["routes"] if r["leg"] == leg)
+
+        def check_motion_ticket():
+            if (self.mode == "hardware" and route["waypoints"]
+                    and (self.motion_ticket_valid is None or not self.motion_ticket_valid(plan, leg, generation))):
+                raise ValueError("Motion requires this leg's active ticket and a local laser-off confirmation.")
+
+        check_motion_ticket()
         speed = plan["motion"].get("speed_mm_s") if leg == "manual_move" else None
         speeds = plan.get("speeds")
         state = self._state()
@@ -1398,6 +1459,7 @@ class Devices:
                 {"run_id": plan["device_run_id"], "target_xy": plan["target_xy"]}
             )
         self._guard_motion(plan)
+        check_motion_ticket()
         self._authorized(generation)
         if not fresh["waypoints"] and plan["purpose"] in {"four_pump_cycle", "custom_cycle"}:
             return {"acknowledged": True, "leg": leg, "position": fresh["start"], "mode": self.mode}
@@ -1650,6 +1712,13 @@ class Devices:
         ):
             raise ValueError("Device preview belongs to a different experiment.")
         with self.lock:
+            if name == "lcu_visa":
+                if self.mode != self.laser.mode:
+                    raise ValueError("Mismatched LCU device mode.")
+                if args["action"] in ("prepare", "receive") and self.mode == "hardware":
+                    if self.desk_reserved or self.owner is None or self.owner.closed:
+                        raise ValueError("The LCU diagnostic requires an idle lab with hardware ownership.")
+                return self.lcu_visa.check(**args)
             if name == "clear_motion_mesh":
                 plan = args["plan"]
                 self._validate(plan)

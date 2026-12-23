@@ -116,7 +116,8 @@ def register_run_tools(mcp, service, start, brief):
 
     @mcp.tool
     def resume_current_run() -> dict:
-        """Resume a paused experiment on request. Never approve a plan or retry an interrupted device action."""
+        """Resume a paused experiment. Physical travel returns to approve_revision for a fresh laser-off check.
+        Never approve a plan or retry an interrupted device action."""
         return change("resume")
 
     @mcp.tool

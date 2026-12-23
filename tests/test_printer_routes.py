@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from mcp_types import ElicitResult, InputRequiredResult
 
 from lab_runtime.api import Command, Service, experiment_server
 from lab_runtime.device_mcp import DeviceClient
@@ -49,7 +50,148 @@ class PrinterRouteTests(unittest.TestCase):
 
     async def accept(self, message, *args, **kwargs):
         self.prompts.append(message)
-        return {"value": True}
+        return {"laser_off": True, "value": True}
+
+    def test_laser_off_is_operator_input_bound_to_revision_and_device_session(self):
+        async def check():
+            async with Client(self.mcp) as client:
+                preview = (await client.call_tool("preview_circle", CIRCLE)).structured_content
+                rid = preview["run_id"]
+                approval = await self.mcp.get_tool("approve_revision")
+                self.assertNotIn("laser_off", approval.parameters["properties"])
+                ctx = SimpleNamespace(_is_modern_protocol=lambda: True, input_responses={})
+                request = await approval.fn(rid, 1, ctx)
+                self.assertIsInstance(request, InputRequiredResult)
+                key, = request.input_requests
+                schema = request.input_requests[key].params.requested_schema
+                self.assertEqual(set(schema["required"]), {"laser_off", "value"})
+                self.assertNotIn("default", schema["properties"]["laser_off"])
+                self.assertIn("checked locally", schema["properties"]["laser_off"]["title"])
+                for content in ({"value": True}, {"value": True, "laser_off": False},
+                                {"value": True, "laser_off": "true"}, {"value": False, "laser_off": True}):
+                    ctx.input_responses = {key: ElicitResult(action="accept", content=content)}
+                    self.assertFalse((await approval.fn(rid, 1, ctx))["approved"])
+                    self.assertFalse(self.runner.tick())
+                    self.assertNotIn("laser_off_review", self.runner.store.get(rid))
+                with self.assertRaisesRegex(ValueError, "laser emission"):
+                    self.runner.control("approve", rid, revision=1, isolation_confirmed=True,
+                                        shutdown_confirmed=True, raman_confirmed=True)
+                revised = (await client.call_tool("revise_motion_preview", {
+                    "run_id": rid, "revision": 1, "speeds": {"xy_mm_s": 15, "z_mm_s": 15},
+                })).structured_content
+                self.assertEqual(revised["revision"], 2)
+                yes = ElicitResult(action="accept", content={"laser_off": True, "value": True})
+                ctx.input_responses = {key: yes}
+                fresh = await approval.fn(rid, 2, ctx)
+                key2, = fresh.input_requests
+                self.assertNotEqual(key2, key)
+                self.assertFalse(self.runner.tick())
+                ctx.input_responses = {key2: yes}
+                await approval.fn(rid, 2, ctx)
+                state = self.runner.store.snapshot(rid)
+                record = state["laser_off_review"]
+                self.assertEqual(record["revision"], 2)
+                self.assertEqual(record["device_proof"], state["plan"]["device_proof"])
+                self.assertTrue(record["operator_reports_emission_off"])
+                self.assertIs(record["emission_readback"], False)
+                self.assertEqual([e["detail"] for e in state["events"] if e["kind"] == "laser_off_review"], [record])
+                status = (await client.call_tool("run_status", {"run_id": rid})).structured_content
+                self.assertTrue(status["laser_off_review"]["operator_reports_emission_off"])
+                self.assertIs(status["laser_off_review"]["emission_readback"], False)
+                self.assertNotIn("request_key", status["laser_off_review"])
+                # A signed plan and a permit still cannot drive hardware outside the active leg.
+                with self.assertRaisesRegex(ValueError, "laser-off confirmation"):
+                    self.owner.call("move", {"plan": state["plan"], "leg": state["plan"]["routes"][0]["leg"],
+                                             **self.owner.call("permit", {})})
+                with patch.object(self.runner, "motion_session", "restarted"):
+                    with patch.object(self.devices, "call", side_effect=AssertionError("issued a device permit")):
+                        self.assertTrue(self.runner.tick())
+                result = self.runner.store.get(rid)
+                self.assertEqual(result["status"], "blocked")
+                self.assertIsNone(result["uncertain"])
+                self.assertIn("laser-off", result["question"])
+                self.assertFalse(self.printer.submitted_scripts)
+        asyncio.run(check())
+
+    def test_pause_needs_a_fresh_local_check_before_remaining_route_without_replaying(self):
+        async def check():
+            async with Client(self.mcp) as client:
+                preview = (await client.call_tool("preview_circle", dict(CIRCLE, return_home=True))).structured_content
+                rid = preview["run_id"]
+                approval = await self.mcp.get_tool("approve_revision")
+                ctx = SimpleNamespace(_is_modern_protocol=lambda: True, input_responses={})
+                first = await approval.fn(rid, 1, ctx)
+                key, = first.input_requests
+                yes = ElicitResult(action="accept", content={"laser_off": True, "value": True})
+                ctx.input_responses = {key: yes}
+                await approval.fn(rid, 1, ctx)
+                self.assertTrue(self.runner.tick())
+                self.assertEqual(len(self.printer.submitted_scripts), 1)
+                await client.call_tool("pause_current_run", {})
+                resumed = (await client.call_tool("resume_current_run", {})).structured_content
+                self.assertEqual(resumed["status"], "awaiting_approval")
+                self.assertFalse(self.runner.tick())
+                again = await approval.fn(rid, 1, ctx)
+                next_key, = again.input_requests
+                self.assertNotEqual(next_key, key)
+                self.assertIn("Completed steps will not repeat", again.input_requests[next_key].params.message)
+                self.assertIn("route leg 2/2 · XYZ 100 / 222 / 200 mm", again.input_requests[next_key].params.message)
+                self.assertEqual(len(self.printer.submitted_scripts), 1)
+                ctx.input_responses = {next_key: yes}
+                await approval.fn(rid, 1, ctx)
+                self.assertTrue(self.runner.tick())
+                self.assertEqual(self.runner.store.get(rid)["status"], "completed")
+                self.assertEqual(len(self.printer.submitted_scripts), 2)
+                self.serial.assert_not_called()
+        asyncio.run(check())
+
+    def test_no_legacy_boolean_approval_and_no_automatic_beam_check_on_a_normal_move(self):
+        async def check():
+            async with Client(self.mcp) as client:
+                preview = (await client.call_tool("preview_move_axes", {"x": 50, "speeds": SPEEDS})).structured_content
+                rid = preview["run_id"]
+                self.assertTrue(preview["laser_off_required"])
+                self.assertFalse(preview.get("printer_only"))
+                with self.assertRaisesRegex(ValueError, "laser emission"):
+                    self.service.act(Command(action="approve", run_id=rid, revision=1))
+                tool = await self.mcp.get_tool("approve_revision")
+
+                async def unsupported(*args, **kwargs):
+                    return SimpleNamespace(action="accept", data=True)
+
+                ctx = SimpleNamespace(_is_modern_protocol=lambda: False, elicit=unsupported)
+                self.assertTrue((await tool.fn(rid, 1, ctx))["approval_required"])
+                self.assertEqual(self.runner.store.get(rid)["status"], "awaiting_approval")
+                self.assertFalse(self.runner.tick())
+                self.assertFalse(self.printer.submitted_scripts)
+                self.serial.assert_not_called()
+
+        with patch.object(self.owner.lcu_visa, "check", side_effect=AssertionError("VISA access")):
+            asyncio.run(check())
+
+    def test_ticket_is_rechecked_immediately_before_motion(self):
+        async def check():
+            async with Client(self.mcp, elicitation_handler=self.accept) as client:
+                preview = (await client.call_tool("preview_circle", CIRCLE)).structured_content
+                rid = preview["run_id"]
+                await client.call_tool("approve_revision", {"run_id": rid, "revision": 1})
+
+                original = self.owner._guard_motion
+                def revoke(plan):
+                    original(plan)
+                    with self.runner.store.tx():
+                        state = self.runner.store.get(rid)
+                        state["laser_off_review"]["operator_reports_emission_off"] = False
+                        self.runner.store.write(state)
+
+                with patch.object(self.owner, "_guard_motion", side_effect=revoke):
+                    self.assertTrue(self.runner.tick())
+                result = self.runner.store.get(rid)
+                self.assertEqual(result["status"], "blocked")
+                self.assertIn("laser-off confirmation", result["question"])
+                self.assertFalse(self.printer.submitted_scripts)
+                self.serial.assert_not_called()
+        asyncio.run(check())
 
     def test_circle_one_form_covers_every_position_without_home_or_nano(self):
         async def check():
@@ -80,6 +222,9 @@ class PrinterRouteTests(unittest.TestCase):
                 await c.call_tool("approve_revision", {"run_id": rid, "revision": 1})
                 self.assertEqual(len(self.prompts), 1)
                 self.assertIn(preview["review"], self.prompts[0])
+                self.assertTrue(preview["laser_off_required"])
+                self.assertIn("laser emission is off", self.prompts[0])
+                self.assertIn("including any return", self.prompts[0])
                 self.assertIn("physically disconnected", self.prompts[0])
                 self.assertIn("USB can stay connected", self.prompts[0])
                 self.ports.assert_not_called()
@@ -310,7 +455,7 @@ class PrinterRouteTests(unittest.TestCase):
     def test_declined_circle_stays_pending_and_can_be_cancelled(self):
         async def decline(message, *args, **kwargs):
             self.prompts.append(message)
-            return {"value": False}
+            return {"laser_off": True, "value": False}
 
         async def check():
             async with Client(self.mcp, elicitation_handler=decline) as c:

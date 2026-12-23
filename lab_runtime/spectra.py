@@ -46,13 +46,13 @@ def resolve_settings(request, status):
     return settings.model_dump(exclude_none=True), blockers
 
 
-def _synthetic_scan(settings, focus_xyz=None):
+def _synthetic_scan(settings, focus_xyz=None, *, focus_power_pct=None):
     waves = np.linspace(788, 1020, 1024)
     signal = 160 + 35 * np.cos(waves / 12)
     for center, width, height in [(822, 2, 930), (861, 4, 520), (883, 1.6, 1560), (938, 8, 340)]:
         signal += height * np.exp(-0.5 * ((waves - center) / width) ** 2)
     now = time.time()
-    scale = settings.laser.power_pct / 100 if settings.laser else 1
+    scale = settings.laser.power_pct / 100 if settings.laser else (focus_power_pct or 100) / 100
     counts = signal * settings.integration_ms / 100 * scale
     if focus_xyz is not None:
         # Deterministic synthetic test surface. It has no connection to the lab's focal distance.
@@ -122,9 +122,13 @@ def _save_csv(path, columns):
     return hashlib.sha256(data).hexdigest()
 
 
-def record(root, run_id, mode, request, check_permit, *, focus_xyz=None, settling_scans=0):
+def record(root, run_id, mode, request, check_permit, *, focus_xyz=None, settling_scans=0,
+           simulate_clipping=False, simulated_focus_power_pct=None):
     settings = SpectrumSettings.model_validate(request)
     Laser.require_supported(mode, settings.model_dump(exclude_none=True))
+    if simulated_focus_power_pct is not None and (mode != "simulation" or settings.laser or focus_xyz is None
+            or settling_scans or type(simulated_focus_power_pct) is not int or not 10 <= simulated_focus_power_pct <= 100):
+        raise ValueError("Synthetic focus power is only valid for a simulated, stationary focus point.")
     spectrum_id = uuid4().hex
     path = _path(root, run_id, spectrum_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,7 +138,16 @@ def record(root, run_id, mode, request, check_permit, *, focus_xyz=None, settlin
             raise ValueError("A shielded dark cannot include a laser exposure or focus scan.")
         scan = _record_dark(settings, mode, check_permit, settling_scans)
     elif mode == "simulation":
-        scan = _synthetic_scan(settings, focus_xyz) if focus_xyz is not None else _synthetic_scan(settings)
+        if simulated_focus_power_pct is not None:
+            scan = _synthetic_scan(settings, focus_xyz, focus_power_pct=simulated_focus_power_pct)
+            scan["simulated_focus_power_pct"] = simulated_focus_power_pct
+        else:
+            scan = _synthetic_scan(settings, focus_xyz) if focus_xyz is not None else _synthetic_scan(settings)
+        if simulate_clipping or simulated_focus_power_pct is not None:
+            # The same synthetic 16-bit model as the focus rehearsal. No real detector limit is implied.
+            scan["saturated"] = [int(bool(flag) or value >= 65535)
+                                 for value, flag in zip(scan["counts"], scan["saturated"], strict=True)]
+            scan["counts"] = [min(value, 65535) for value in scan["counts"]]
     else:
         scan = collect_spectrum(settings, check_permit)
     if settings.laser:

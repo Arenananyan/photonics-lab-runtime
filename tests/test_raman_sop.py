@@ -60,6 +60,8 @@ class RamanProcedure(unittest.TestCase):
                 guides = [(await c.call_tool("get_raman_sop", {"language": lang})).data for lang in ("en", "hy")]
                 for guide in guides:
                     self.assertFalse(guide["hardware_laser_control"])
+                    self.assertEqual(guide["lcu"]["usb_loss_behavior"], "last_setting_may_persist")
+                    self.assertFalse(guide["lcu"]["beam_off_verified"])
                     self.assertFalse(guide["emission_readback"])
                     self.assertEqual(len(guide["sources"]), 5)
                     self.assertEqual([s["id"] for s in guide["steps"]], [
@@ -341,6 +343,55 @@ class RamanProcedure(unittest.TestCase):
                 self.assertEqual(detector.call_count, 5)
         with (patch.object(spectra, "instrument_status", return_value=status),
               patch.object(spectra, "collect_spectrum", side_effect=mock_scan) as detector,
+              patch.object(self.owner, "_state", side_effect=AssertionError("stage")),
+              patch.object(self.owner.laser, "exposure", side_effect=AssertionError("laser")),
+              patch.object(self.runner, "mode", "hardware"), patch.object(self.owner, "mode", "hardware")):
+            asyncio.run(check())
+
+    def test_interrupted_sample_requires_operator_off_before_releasing_motion(self):
+        status = spectra.instrument_status("simulation")
+        prompts = []
+
+        async def confirm(message, *args, **kwargs):
+            prompts.append(message)
+            return {"value": len(prompts) % 2 == 0}
+
+        async def check():
+            dark = self.preview(DARK)
+            self.runner.control("approve", dark["id"], revision=1, raman_confirmed=True)
+            self.runner.tick()
+            async with Client(self.mcp, elicitation_handler=confirm) as client:
+                for fail in (False, True):
+                    rid = self.preview(sample(dark["id"]))["id"]
+                    self.runner.control("approve", rid, revision=1, raman_confirmed=True)
+                    if fail:
+                        with patch.object(spectra, "collect_spectrum", side_effect=TimeoutError("timeout")):
+                            self.runner.tick()
+                    else:
+                        self.runner.control("stop", rid)
+                    pending = self.runner.store.get(rid)
+                    self.assertEqual(pending["uncertain"], "acquire_spectrum")
+                    self.assertTrue(reserves_equipment(pending))
+                    with self.assertRaisesRegex(ValueError, "emission off"):
+                        self.runner.control("reconcile", rid, answer="free text")
+                    with self.assertRaisesRegex(ValueError, "emission off"):
+                        self.runner.control("reconcile", rid, revision=2, answer="wrong", shutdown_confirmed=True)
+                    args = {"run_id": rid, "operator_observation": "Inspected locally"}
+                    decline = (await client.call_tool("reconcile_interruption", args)).data
+                    self.assertFalse(decline["recorded"])
+                    with self.assertRaisesRegex(ValueError, "reserved"):
+                        self.preview()
+                    await client.call_tool("reconcile_interruption", args)
+                    result = self.runner.store.get(rid)
+                    self.assertEqual(result["status"], "stopped")
+                    self.assertFalse(reserves_equipment(result))
+                    self.assertTrue(result["raman_interruption_closeout"]["operator_reports_emission_off"])
+                    self.assertFalse(result["raman_interruption_closeout"]["emission_readback"])
+                    self.assertEqual(result["observations"], [])
+                    self.assertIn(rid, prompts[-1])
+                    self.assertIn("off now", prompts[-1])
+        with (patch.object(spectra, "instrument_status", return_value=status),
+              patch.object(spectra, "collect_spectrum", side_effect=lambda s, _: spectra._synthetic_scan(s)),
               patch.object(self.owner, "_state", side_effect=AssertionError("stage")),
               patch.object(self.owner.laser, "exposure", side_effect=AssertionError("laser")),
               patch.object(self.runner, "mode", "hardware"), patch.object(self.owner, "mode", "hardware")):

@@ -7,6 +7,7 @@ import time
 from .camera_targets import _read_raw_pair, measure_saved_targets, register_target_pair, target_profile_path
 
 from .connections import connection_report, explain_blockers
+from .motion_review import required as requires_laser_off
 from .runner import reserves_equipment
 
 
@@ -146,6 +147,11 @@ def brief_run(run):
         result["can_request_approval"] = not (
             plan.get("blockers") or plan.get("preview_blocker") or plan.get("motion_enabled") is False
             or plan.get("pump_enabled") is False or run.get("uncertain") or run.get("ticket"))
+        if requires_laser_off(plan, run["mode"]):
+            result["laser_off_required"] = True
+    if (record := run.get("laser_off_review")) and record.get("revision") == run["revision"]:
+        result["laser_off_review"] = {key: record[key] for key in (
+            "revision", "at", "operator_reports_emission_off", "emission_readback") if key in record}
     if 0 <= run.get("cycle_index", -1) < len(plan.get("routes", [])):
         index = run["cycle_index"]
         route = plan["routes"][index]

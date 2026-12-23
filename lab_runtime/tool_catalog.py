@@ -31,6 +31,9 @@ GROUPS = {
     """,
     "raman": """
         raman_status get_raman_sop finish_raman_measurement laser_status read_laser_controller_id identify_laser_controller preview_laser_spectrum
+        lcu_status lcu_visa_status connect_lcu read_lcu_visa open_lcu simulate_lcu_signals simulate_lcu_capture
+        rehearse_lcu_controls preview_lcu_sequence stop_lcu_sequence
+        calibrate_raman_z estimate_raman_z plan_raman_focus rehearse_raman_autofocus
         preview_raman_focus read_raman_focus compare_raman_focus
         list_spectrometers avasoft8_status open_avasoft8 list_avasoft_spectra
         read_avasoft_spectrum preview_raman_position preview_raman_points preview_raman_on_droplets
